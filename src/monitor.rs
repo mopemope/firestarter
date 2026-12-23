@@ -1,14 +1,13 @@
-use crate::app::{get_app_name, APP_NAME_UPPER};
+use crate::app::get_app_name;
 use crate::command::*;
 use crate::config::WorkerConfig;
-use crate::process::{process_exited, process_output};
+use crate::process::{process_exited, HelperProcess};
 use crate::reloader;
 use crate::signal::Signal;
-use crate::sock::ListenFd;
+use crate::sock::{ListenFd, SocketPath};
 use crate::utils::{format_duration, set_nonblock};
 use crate::worker::Worker;
 use anyhow::{Context, Error, Result};
-use glob::glob;
 use libc;
 use log::{debug, error, info, trace, warn};
 use mio::unix::SourceFd;
@@ -17,22 +16,34 @@ use nix::sys::signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{close, fork, getpid, ForkResult, Pid};
 use std::collections::HashMap;
+use std::convert::TryFrom;
 use std::io::{copy, ErrorKind, Write};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
-use std::process::{exit, Child};
+use std::process::exit;
 use std::string::String;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::{env, fs, path, thread, time};
 
+static MONITOR_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
 extern "C" fn handle_signal(signum: i32) {
-    let s = signum as libc::c_int;
-    let sigint = signal::SIGINT as libc::c_int;
-    let sigquit = signal::SIGQUIT as libc::c_int;
-    if s != sigint && s != sigquit {
-        env::set_var(
-            format!("{}_HANDLE_SIGNAL", APP_NAME_UPPER),
-            format!("{}", signum),
+    MONITOR_SIGNAL.store(signum, Ordering::Relaxed);
+}
+
+pub fn wait_delay(seconds: u64) -> Result<()> {
+    let start = time::Instant::now();
+    let delay = time::Duration::from_secs(seconds);
+    loop {
+        anyhow::ensure!(
+            MONITOR_SIGNAL.load(Ordering::Relaxed) == 0,
+            "monitor received a signal"
         );
+        let remaining = delay.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Ok(());
+        }
+        thread::sleep(remaining.min(time::Duration::from_millis(100)));
     }
 }
 
@@ -40,6 +51,7 @@ pub enum ExitStatus {
     StillAlive,
     Interrupt,
     ForceExit,
+    Failed(i32),
     Restart,
 }
 
@@ -47,16 +59,18 @@ pub struct MonitorProcess {
     pub name: String,
     pub pid: Option<Pid>,
     sock_path: String,
-    pub listen_fd: Vec<RawFd>,
-    pub cmd_path: path::PathBuf,
-    pub cmd_mtime: time::SystemTime,
-    pub upgrade_process: Option<Child>,
-    pub upgrade_active_time: time::SystemTime,
+    control_path: Option<SocketPath>,
+    pub executable: (path::PathBuf, time::SystemTime),
+    pub upgrade_process: Option<HelperProcess>,
+    pub upgrade_active_time: time::Instant,
 }
 
-fn close_fds() {
-    for i in 3..128 {
+fn close_fds(except: RawFd, end: RawFd) {
+    for i in 3..128.max(end) {
         let fd = i as RawFd;
+        if fd == except {
+            continue;
+        }
         // ignore
         if let Err(e) = close(fd) {
             trace!("fd close err {}", e);
@@ -66,140 +80,55 @@ fn close_fds() {
 
 impl Drop for MonitorProcess {
     fn drop(&mut self) {
-        self.close_listen_fd();
-        self.remove_ctrl_sock();
+        if self.pid.is_some() {
+            self.remove_process_watch_files();
+        }
     }
 }
 
 impl MonitorProcess {
-    pub fn new(name: &str, config: &WorkerConfig) -> Result<Self> {
+    pub fn launch(name: &str, config: &WorkerConfig) -> Result<Self> {
         let sock_path = config.control_sock(&name);
-        let cmd_path = reloader::cmd_path(&config);
-        let metadata = cmd_path.metadata().context("failed get metadata")?;
-        let cmd_mtime = metadata.modified().context("failed get metadata")?;
-
-        Ok(MonitorProcess {
+        let executable = reloader::executable(config)
+            .with_context(|| format!("[{}] invalid exec_start", name))?;
+        let mut monitor = MonitorProcess {
             name: name.to_owned(),
             pid: None,
             sock_path,
-            listen_fd: Vec::new(),
-            cmd_path,
-            cmd_mtime,
+            control_path: None,
+            executable,
             upgrade_process: None,
-            upgrade_active_time: time::SystemTime::now(),
-        })
+            upgrade_active_time: time::Instant::now(),
+        };
+        monitor.spawn(name, config)?;
+        Ok(monitor)
     }
 
     pub fn is_upgrade_active_time(&self, timeout: u64) -> bool {
-        match self.upgrade_active_time.elapsed() {
-            Ok(elapsed) => {
-                let sec = elapsed.as_secs();
-                sec > timeout
-            }
-            Err(e) => {
-                warn!("fail get elapsed. caused by: {}", e);
-                false
-            }
-        }
+        self.upgrade_active_time.elapsed() >= time::Duration::from_secs(timeout)
     }
 
-    fn close_listen_fd(&self) {
-        for fd in &self.listen_fd {
-            if let Err(e) = close(*fd) {
-                trace!("fail close fd {}. caused by: {}", fd, e);
-            }
-        }
-    }
-
-    pub fn remove_ctrl_sock(&self) {
-        let sock_path = &self.sock_path;
-        if path::Path::new(sock_path).exists() {
-            let pid = self.pid.unwrap();
-            if let Err(e) = fs::remove_file(&sock_path) {
-                warn!(
-                    "fail remove control socket {}. caused by: {} pid [{}]",
-                    sock_path, e, pid
-                );
-            } else {
-                info!("remove control socket. {} pid [{}]", &sock_path, pid);
-            }
-        }
-        self.remove_process_watch_files();
-    }
-
-    pub fn remove_process_watch_files(&self) {
-        if let Some(root) = env::temp_dir().to_str() {
-            if let Ok(paths) = glob(&format!(
-                "{}/{}-process-{}-*",
-                root,
-                get_app_name(),
-                self.name
-            )) {
-                for entry in paths {
-                    match entry {
-                        Ok(ref path) => {
-                            if let Err(e) = fs::remove_file(path) {
-                                warn!("fail remove watch file {:?}. caused by: {}", path, e);
-                            } else {
-                                info!("remove watch file {:?}", path);
-                            }
-                        }
-                        Err(e) => {
-                            warn!("fail get path. caused by: {}", e);
-                        }
-                    }
+    fn remove_process_watch_files(&self) {
+        let prefix = format!("{}-process-{}-", get_app_name(), self.name);
+        if let Ok(entries) = fs::read_dir(env::temp_dir()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let id = name
+                    .to_str()
+                    .and_then(|n| n.strip_prefix(&prefix))
+                    .and_then(|n| n.strip_suffix(".id"));
+                if id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())) {
+                    let _ = fs::remove_file(entry.path());
                 }
             }
-        }
-    }
-
-    pub fn send_ctrl_command(&self, cmd: &CtrlCommand) -> Result<()> {
-        let sock_path = &self.sock_path;
-        send_ctrl_command(sock_path, cmd)?;
-        Ok(())
-    }
-
-    fn listen_fds(&mut self, config: &WorkerConfig) -> Result<Vec<RawFd>> {
-        let mut fds = Vec::new();
-        for addr in &config.socket_address {
-            let listen_fd: ListenFd = addr.parse().context("failed parse sock addr")?;
-            debug!("try listen sock {}. pid [{}]", addr, getpid());
-            let raw_fd = listen_fd.create_raw_fd(128)?;
-            info!(
-                "listen {}. pid [{}]",
-                listen_fd.describe_raw_fd(raw_fd)?,
-                getpid()
-            );
-            fds.push(raw_fd);
-        }
-        Ok(fds)
-    }
-
-    fn listen_ctrl_sock(&mut self) -> Result<RawFd> {
-        let control_sock = &self.sock_path;
-        let listen_fd: ListenFd = control_sock.parse().context("failed parse socket")?;
-        match listen_fd {
-            ListenFd::UnixListener(_) => {
-                let raw_fd = listen_fd.create_raw_fd(1)?;
-                // mio 1.x is edge-triggered only, and the monitor drains the
-                // control socket with accept-until-WouldBlock loops; a
-                // blocking listener would hang on the second accept call.
-                set_nonblock(raw_fd)?;
-                info!(
-                    "listen control socket {}. pid [{}]",
-                    listen_fd.describe_raw_fd(raw_fd)?,
-                    getpid(),
-                );
-                Ok(raw_fd)
-            }
-            _ => Err(anyhow::format_err!("{:?} not support", listen_fd)),
         }
     }
 
     pub fn try_wait(&mut self) -> Result<ExitStatus> {
         let self_pid = getpid();
         let flag = WaitPidFlag::WNOHANG;
-        match waitpid(None, Some(flag)) {
+        match waitpid(self.pid.context("monitor has no pid")?, Some(flag)) {
+            Err(nix::errno::Errno::EINTR) => Ok(ExitStatus::StillAlive),
             Ok(WaitStatus::StillAlive) => Ok(ExitStatus::StillAlive),
             Ok(WaitStatus::Exited(pid, status)) => {
                 debug!(
@@ -207,11 +136,11 @@ impl MonitorProcess {
                     status,
                     libc::pid_t::from(pid),
                 );
-                if status == 255 {
-                    Ok(ExitStatus::Restart)
-                } else {
-                    Ok(ExitStatus::Interrupt)
-                }
+                Ok(match status {
+                    255 => ExitStatus::Restart,
+                    0 => ExitStatus::Interrupt,
+                    other => ExitStatus::Failed(other),
+                })
             }
             Ok(WaitStatus::Continued(_pid)) => Ok(ExitStatus::StillAlive),
             Ok(WaitStatus::Stopped(pid, signal)) => {
@@ -249,33 +178,57 @@ impl MonitorProcess {
         }
     }
 
-    pub fn spawn(&mut self, name: &str, config: &WorkerConfig) -> Result<bool> {
-        let key = config.environment_base_name.to_owned();
-        match unsafe { fork() }.expect("failed fork") {
-            ForkResult::Parent { child } => {
-                // parent
-                self.pid = Some(child);
-                Ok(true)
+    fn spawn(&mut self, name: &str, config: &WorkerConfig) -> Result<()> {
+        let (listener, path) = ListenFd::bind_control(&self.sock_path)?;
+        self.control_path = Some(path);
+        let mut signals = signal::SigSet::empty();
+        for sig in [
+            signal::SIGINT,
+            signal::SIGQUIT,
+            signal::SIGTERM,
+            signal::SIGABRT,
+            signal::SIGHUP,
+        ] {
+            signals.add(sig);
+        }
+        let old_mask = signals.thread_swap_mask(signal::SigmaskHow::SIG_BLOCK)?;
+        let fork_result = unsafe { fork() };
+        match fork_result {
+            Err(e) => {
+                old_mask.thread_set_mask()?;
+                Err(e.into())
             }
-            ForkResult::Child => {
-                let pid = getpid();
-                self.pid = Some(pid);
-                let mut worker = Worker::new(name, config);
-                if let Err(e) = self.start_monitoring(&key, &mut worker, config) {
-                    warn!("exited monitor. caused by: {} pid: [{}]", e, pid);
-                    return Err(e);
+            Ok(ForkResult::Parent { child }) => {
+                self.pid = Some(child);
+                old_mask.thread_set_mask()?;
+                Ok(())
+            }
+            Ok(ForkResult::Child) => {
+                self.pid = Some(getpid());
+                let result = self.start_monitoring(name, config, listener, old_mask);
+                if let Err(e) = &result {
+                    warn!("exited monitor [{}]. caused by: {:#}", name, e);
                 }
-                Ok(false)
+                // Never return into the daemon loop or drop inherited daemon resources.
+                let code = match MONITOR_SIGNAL.load(Ordering::Relaxed) {
+                    n if n == libc::SIGTERM || n == libc::SIGHUP || n == libc::SIGABRT => 255,
+                    n if n == libc::SIGINT || n == libc::SIGQUIT => 0,
+                    _ => i32::from(result.is_err()),
+                };
+                exit(code);
             }
         }
     }
 
     fn start_monitoring(
-        &mut self,
-        key: &str,
-        worker: &mut Worker,
+        &self,
+        name: &str,
         config: &WorkerConfig,
-    ) -> Result<bool> {
+        listener: UnixListener,
+        old_mask: signal::SigSet,
+    ) -> Result<()> {
+        let key = &config.environment_base_name;
+        let mut worker = Worker::new(name, config);
         let sa = signal::SigAction::new(
             signal::SigHandler::Handler(handle_signal),
             signal::SaFlags::empty(),
@@ -288,89 +241,62 @@ impl MonitorProcess {
             signal::sigaction(signal::SIGABRT, &sa).context("failed set sigaction")?;
             signal::sigaction(signal::SIGHUP, &sa).context("failed set sigaction")?;
         }
-        if config.warmup_delay > 0 {
-            let delay = time::Duration::from_secs(config.warmup_delay);
-            thread::sleep(delay);
-        }
+        old_mask.thread_set_mask()?;
+        wait_delay(config.warmup_delay)?;
 
         let pid = self.pid.context("failed get pid")?;
         info!("launched [{}] monitor process. pid [{}]", worker.name, pid);
-        // 1. close all fd
-        close_fds();
-        // 2. listen fd
-        let fds = self.listen_fds(config).context("failed listen fd")?;
-        // child
-        if !fds.is_empty() {
-            let listen_fds = fds.len();
-            info!(
-                "listen [{}] fd {:?}. set env LISTEN_FDS={:?}. pid [{}]",
-                worker.name,
-                fds,
-                listen_fds,
-                getpid()
-            );
-            worker.add_extra_env("LISTEN_FDS", &listen_fds.to_string());
-            worker.add_extra_env(&format!("{}_FD_COUNT", key), &listen_fds.to_string());
-            for (i, fd) in fds.iter().enumerate() {
-                worker.add_extra_env(&format!("{}_FD_{}", key, i), &fd.to_string());
-                self.listen_fd.push(*fd);
-            }
+        // Reserve the control fd just above the systemd shared-fd range.
+        // Other inherited fds (including the daemon listener) belong to the parent.
+        let source = listener.into_raw_fd();
+        let ctrl_fd = i32::try_from(config.socket_address.len())?
+            .checked_add(3)
+            .context("too many sockets")?;
+        close_fds(source, ctrl_fd);
+        if source != ctrl_fd {
+            crate::utils::cvt(unsafe { libc::dup2(source, ctrl_fd) })?;
+            close(source)?;
         }
-
-        // 3. open control socket
-        let ctrl_fd = self
-            .listen_ctrl_sock()
-            .context("failed open control socket")?;
+        let listener = unsafe { UnixListener::from_raw_fd(ctrl_fd) };
+        crate::utils::cvt(unsafe { libc::fcntl(ctrl_fd, libc::F_SETFD, 0) })?;
+        let mut sockets = Vec::new();
+        for (i, addr) in config.socket_address.iter().enumerate() {
+            let spec: ListenFd = addr.parse().context("failed parse socket address")?;
+            let (fd, path) = spec.bind(128)?;
+            info!(
+                "listen {}. pid [{}]",
+                spec.describe_raw_fd(fd.as_raw_fd())?,
+                pid
+            );
+            worker.add_extra_env(&format!("{}_FD_{}", key, i), &fd.as_raw_fd().to_string());
+            sockets.push((fd, path));
+        }
+        if !sockets.is_empty() {
+            let count = sockets.len().to_string();
+            worker.add_extra_env("LISTEN_FDS", &count);
+            worker.add_extra_env(&format!("{}_FD_COUNT", key), &count);
+        }
         worker.add_extra_env(&format!("{}_SOCK_FD", key), &ctrl_fd.to_string());
         worker.add_extra_env(&format!("{}_SOCK_PATH", key), &self.sock_path);
-        worker.add_extra_env(&format!("{}_MASTER_PID", key), &getpid().to_string());
+        worker.add_extra_env(&format!("{}_MASTER_PID", key), &pid.to_string());
 
         let giveup = config.giveup;
         // 4. create monitor
-        let mut monitor = Monitor::new(ctrl_fd, giveup)?;
+        let mut monitor = Monitor::new(listener, giveup)?;
         monitor.watch_ctrl_fd(ctrl_fd)?;
-        // 5. spawn worker
-        if fds.is_empty() || worker.start_immediate() {
+        if sockets.is_empty() || worker.start_immediate() {
             worker.run(&mut monitor)?;
         } else {
-            // watch_fd
-            for fd in fds {
-                let raw_fd = fd as RawFd;
-                monitor.watch_listen_fd(raw_fd)?;
+            for (fd, _) in &sockets {
+                monitor.watch_listen_fd(fd.as_raw_fd())?;
             }
         }
-        // 6. monitor.run
-        if let Err(e) = monitor.start(worker) {
-            // error occuer cleanup worker process
-            if let Err(e) = worker.signal_all(Signal::SIGTERM) {
-                warn!("fail send signal SIGTERM. caused by: {}", e);
-            }
-            if let Err(e) = monitor.wait_process_io(worker, 1) {
-                warn!("fail worker cleanup. caused by: {}", e);
-            }
-            if let Ok(_var) = env::var(format!("{}_HANDLE_SIGNAL", APP_NAME_UPPER)) {
-                exit(-1);
-            }
-            return Err(e);
+        let result = monitor.start(&mut worker);
+        if result.is_err() {
+            let _ = worker.signal_all(Signal::SIGTERM);
+            let _ = monitor.wait_process_io(&mut worker, 1);
         }
-
-        Ok(false)
-    }
-
-    pub fn stop(&mut self) -> Result<()> {
-        self.send_ctrl_command(&CtrlCommand {
-            command: Command::StopMonitor,
-            pid: 0,
-            signal: Some(Signal::SIGTERM),
-        })
-    }
-
-    pub fn kill_all(&mut self) -> Result<()> {
-        self.send_ctrl_command(&CtrlCommand {
-            command: Command::KillAll,
-            pid: 0,
-            signal: Some(Signal::SIGKILL),
-        })
+        result
     }
 }
 
@@ -380,7 +306,6 @@ pub enum OutputKind {
 }
 
 struct IOEvent {
-    pub fd: RawFd,
     pub reader: fs::File,
     pub kind: OutputKind,
 }
@@ -388,13 +313,6 @@ struct IOEvent {
 enum FdEvent {
     CtrlFdEvent,
     ListenFdEvent(RawFd),
-}
-
-impl IOEvent {
-    fn new(fd: RawFd, kind: OutputKind) -> Self {
-        let reader: fs::File = unsafe { fs::File::from_raw_fd(fd) };
-        IOEvent { fd, reader, kind }
-    }
 }
 
 pub struct Monitor {
@@ -409,8 +327,7 @@ pub struct Monitor {
 }
 
 impl Monitor {
-    pub fn new(fd: RawFd, giveup: u64) -> Result<Self> {
-        let listener: UnixListener = unsafe { UnixListener::from_raw_fd(fd) };
+    pub fn new(listener: UnixListener, giveup: u64) -> Result<Self> {
         let pid = getpid();
         let poll = Poll::new().context("failed create poll")?;
         Ok(Monitor {
@@ -430,13 +347,20 @@ impl Monitor {
         Token(self.token_count)
     }
 
-    pub fn watch_io(&mut self, fd: RawFd, kind: OutputKind) -> Result<()> {
+    pub fn watch_io(&mut self, reader: OwnedFd, kind: OutputKind) -> Result<()> {
+        let fd = reader.as_raw_fd();
         let token = self.next_token();
         set_nonblock(fd)?;
         self.poll
             .registry()
             .register(&mut SourceFd(&fd), token, Interest::READABLE)?;
-        self.io_events.insert(token, IOEvent::new(fd, kind));
+        self.io_events.insert(
+            token,
+            IOEvent {
+                reader: fs::File::from(reader),
+                kind,
+            },
+        );
         Ok(())
     }
 
@@ -489,7 +413,7 @@ impl Monitor {
             }
             Command::Stop => {
                 let signal = signal.unwrap_or(Signal::SIGTERM);
-                let pids = worker.stop_processes(self, signal)?;
+                let pids = worker.stop(self, signal)?;
                 CommandResponse {
                     status: Status::Ok,
                     command: command.clone(),
@@ -565,7 +489,9 @@ impl Monitor {
             Command::StopMonitor => {
                 self.active = false;
                 let signal = signal.unwrap_or(Signal::SIGTERM);
-                let _pids = worker.signal_and_wait(signal)?;
+                worker.signal_all(signal)?;
+                self.wait_process_io(worker, 1)?;
+                worker.kill()?;
                 CommandResponse {
                     status: Status::Ok,
                     command: command.clone(),
@@ -609,12 +535,12 @@ impl Monitor {
     fn wait_activate_socket(&mut self, worker: &mut Worker) -> Result<()> {
         // activate
         let mut events = Events::with_capacity(8);
-        while !worker.active {
+        while self.active && !worker.active {
             info!(
                 "wait client connection [{}]. pid [{}]",
                 worker.name, self.pid
             );
-            self.poll.poll(&mut events, None)?;
+            self.poll_events(&mut events, time::Duration::from_secs(1))?;
             for event in &events {
                 let token = event.token();
                 if let Some(fd) = self.get_listen_event(token)? {
@@ -633,63 +559,29 @@ impl Monitor {
     }
 
     fn process_log_event(&mut self, worker: &mut Worker, token: Token) -> Result<bool> {
-        let remove = if let Some(ref mut event) = self.io_events.get_mut(&token) {
-            let mut remove = false;
-            let size = match event.kind {
-                OutputKind::StdOut => {
-                    if let Some(ref mut writer) = worker.stdout_log {
-                        match copy(&mut event.reader, writer) {
-                            Ok(size) => {
-                                writer.flush()?;
-                                size
-                            }
-                            Err(e) => {
-                                if e.raw_os_error() == Some(libc::EWOULDBLOCK)
-                                    || e.raw_os_error() == Some(libc::EAGAIN)
-                                {
-                                    writer.flush()?;
-                                    return Ok(false);
-                                } else {
-                                    return Err(Error::new(e));
-                                }
-                            }
-                        }
-                    } else {
-                        return Ok(false);
-                    }
-                }
-                OutputKind::StdErr => {
-                    if let Some(ref mut writer) = worker.stderr_log {
-                        match copy(&mut event.reader, writer) {
-                            Ok(size) => {
-                                writer.flush()?;
-                                size
-                            }
-                            Err(e) => {
-                                if e.raw_os_error() == Some(libc::EWOULDBLOCK)
-                                    || e.raw_os_error() == Some(libc::EAGAIN)
-                                {
-                                    writer.flush()?;
-                                    return Ok(false);
-                                } else {
-                                    return Err(Error::new(e));
-                                }
-                            }
-                        }
-                    } else {
-                        return Ok(false);
-                    }
-                }
-            };
-            if size == 0 {
-                self.poll.registry().deregister(&mut SourceFd(&event.fd))?;
-                remove = true;
-            }
-            remove
-        } else {
-            false
+        let Some(event) = self.io_events.get_mut(&token) else {
+            return Ok(false);
         };
-        Ok(remove)
+        let writer = match event.kind {
+            OutputKind::StdOut => &mut worker.stdout_log,
+            OutputKind::StdErr => &mut worker.stderr_log,
+        };
+        let writer = writer.as_mut().context("missing worker log")?;
+        let eof = match copy(&mut event.reader, writer) {
+            Ok(_) => true,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
+            Err(e) => return Err(e.into()),
+        };
+        writer.flush()?;
+        Ok(eof)
+    }
+
+    fn poll_events(&mut self, events: &mut Events, timeout: time::Duration) -> Result<()> {
+        if MONITOR_SIGNAL.load(Ordering::Relaxed) != 0 {
+            anyhow::bail!("monitor received termination signal");
+        }
+        self.poll.poll(events, Some(timeout))?;
+        Ok(())
     }
 
     fn get_listen_event(&mut self, token: Token) -> Result<Option<RawFd>> {
@@ -713,26 +605,19 @@ impl Monitor {
         false
     }
 
-    fn get_ack_event(&mut self, token: Token) -> Result<Option<Signal>> {
-        if !self.is_ctrl_event(token) {
-            return Ok(None);
-        }
-        // mio 1.x only has edge-triggered readiness: drain the control socket
-        // so a queued ack behind another connection cannot be deferred by up
-        // to one poll timeout (the old level-triggered behavior).
+    fn read_acks(&self, default: Signal, acks: &mut Vec<Signal>) -> Result<()> {
         loop {
-            let (stream, _addr) = match self.ctrl_sock.accept() {
+            let (stream, _) = match self.ctrl_sock.accept() {
                 Ok(pair) => pair,
-                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
-                Err(e) => return Err(Error::new(e)),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e.into()),
             };
-            let cmd = read_command(&stream)?;
-            match cmd.command {
-                Command::Ack => return Ok(cmd.signal),
-                _ => warn!("now upgrading. ignore command. pid [{}]", self.pid),
+            match read_command(&stream) {
+                Ok(cmd) if cmd.command == Command::Ack => acks.push(cmd.signal.unwrap_or(default)),
+                Ok(_) => warn!("now upgrading. ignore command. pid [{}]", self.pid),
+                Err(e) => warn!("invalid monitor command: {}", e),
             }
         }
-        Ok(None)
     }
 
     fn process_ctrl_event(&mut self, worker: &mut Worker, token: Token) -> Result<()> {
@@ -747,11 +632,21 @@ impl Monitor {
                 Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(Error::new(e)),
             };
-            let cmd = read_command(&stream)?;
+            let cmd = match read_command(&stream) {
+                Ok(cmd) => cmd,
+                Err(e) => {
+                    warn!("invalid monitor command: {}", e);
+                    continue;
+                }
+            };
             let res = self.send_ctrl_command(&cmd, worker);
             match res.command {
                 Command::Ack => debug!("ignore ack response.it is not an upgrade"),
-                _ => send_response(&mut stream, &res)?,
+                _ => {
+                    if let Err(e) = send_response(&mut stream, &res) {
+                        warn!("failed to send response: {}", e);
+                    }
+                }
             }
         }
         Ok(())
@@ -771,19 +666,18 @@ impl Monitor {
         };
 
         let mut fail = 0;
-        let timeout = Some(time::Duration::from_secs(1));
+        let mut pending = 0;
+        let mut retry_at = time::Instant::now();
+        let timeout = time::Duration::from_secs(1);
         let mut events = Events::with_capacity(1024);
         let mut now = time::SystemTime::now();
 
         while self.active {
-            let mut alive = true;
-            self.poll.poll(&mut events, timeout)?;
-            let has_events = !events.is_empty();
+            self.poll_events(&mut events, timeout)?;
             for event in &events {
                 let token = event.token();
                 // catch err ?
                 if self.process_log_event(worker, token)? {
-                    alive = false;
                     self.io_events.remove(&token);
                 }
                 if let Err(e) = self.process_ctrl_event(worker, token) {
@@ -800,22 +694,33 @@ impl Monitor {
                     now = time::SystemTime::now();
                 }
             }
-            if alive && has_events {
+            if !self.active {
+                break;
+            }
+            let (alive, respawn) = worker.health_check();
+            if !worker.active {
+                pending = 0;
+                fail = 0;
                 continue;
             }
-            let (_alive, respawn) = worker.health_check();
-            for _ in 0..respawn {
-                if let Err(e) = worker.run_process(self) {
-                    error!("respawn error. caused by: {} pid [{}]", e, self.pid);
-                    fail += 1;
-                    if self.giveup != 0 && fail >= self.giveup {
-                        // giveup !!
-                        self.active = false;
-                        error!("GIVEUP! the process can not started. pid [{}]", self.pid);
+            pending =
+                (pending + respawn).min((worker.num_processes as usize).saturating_sub(alive));
+            while pending > 0 && time::Instant::now() >= retry_at {
+                match worker.run_process(self) {
+                    Ok(_) => {
+                        pending -= 1;
+                        fail = 0;
                     }
-                } else {
-                    // reset
-                    fail = 0;
+                    Err(e) => {
+                        fail += 1;
+                        error!("respawn error. caused by: {} pid [{}]", e, self.pid);
+                        anyhow::ensure!(
+                            self.giveup == 0 || fail < self.giveup,
+                            "gave up after {} spawn failures",
+                            fail
+                        );
+                        retry_at = time::Instant::now() + time::Duration::from_secs(1);
+                    }
                 }
             }
         }
@@ -827,149 +732,65 @@ impl Monitor {
     pub fn wait_ack(&mut self, worker: &mut Worker, ack_signal: Signal) -> Result<Vec<Signal>> {
         let mut events = Events::with_capacity(1024);
         let mut ack = Vec::new();
-        let timeout = Some(time::Duration::from_secs(1));
-        let mut count = 0;
-        while ack.is_empty() && count < 10 {
-            if let Err(e) = self.poll.poll(&mut events, timeout) {
-                // cleanup
-                worker.signal_all(Signal::SIGTERM)?;
-                if let Ok(_var) = env::var(format!("{}_HANDLE_SIGNAL", APP_NAME_UPPER)) {
-                    exit(-1);
-                }
-                return Err(Error::new(e));
-            }
-            count += 1;
+        let timeout = time::Duration::from_secs(1);
+        // Commands and logs may have become ready in another nested poll.
+        self.read_acks(ack_signal, &mut ack)?;
+        if ack.is_empty() {
+            self.poll_events(&mut events, timeout)?;
             for event in &events {
                 let token = event.token();
                 if self.process_log_event(worker, token)? {
                     self.io_events.remove(&token);
                 }
-                let signal = self.get_ack_event(token)?;
-                ack.push(signal.unwrap_or(ack_signal));
-            }
-
-            let mut i = 0;
-            while i != worker.processes.len() {
-                if process_exited(&mut worker.processes[i]) {
-                    let mut p = worker.processes.remove(i);
-                    if let Err(_e) = worker.cleanup_process(&mut p) {
-                        //
-                    }
-                    info!("exited process {}", p.process_name(),);
-                } else {
-                    i += 1;
+                if self.is_ctrl_event(token) {
+                    self.read_acks(ack_signal, &mut ack)?;
                 }
             }
         }
-
+        worker.processes.retain_mut(|p| !process_exited(p));
         Ok(ack)
     }
 
-    pub fn wait_on_upgrader(&mut self, worker: &mut Worker, upgrader: &mut Child) -> Result<bool> {
-        let timeout = Some(time::Duration::from_secs(1));
+    pub fn wait_on_helper(
+        &mut self,
+        worker: &mut Worker,
+        helper: &mut HelperProcess,
+    ) -> Result<bool> {
         let mut events = Events::with_capacity(1024);
-        let mut now = time::SystemTime::now();
-        let upgrade_timeout = time::SystemTime::now();
-
         loop {
-            if let Err(e) = self.poll.poll(&mut events, timeout) {
-                if let Err(e) = worker.signal_all(Signal::SIGTERM) {
-                    warn!("fail send signal SIGTERM. caused by: {:?}", e);
-                }
-                if let Ok(_var) = env::var(format!("{}_HANDLE_SIGNAL", APP_NAME_UPPER)) {
-                    exit(-1);
-                }
-                return Err(Error::new(e));
+            if let Some(success) = helper.try_wait()? {
+                return Ok(success);
             }
+            self.poll_events(&mut events, time::Duration::from_secs(1))?;
             for event in &events {
                 let token = event.token();
                 if self.process_log_event(worker, token)? {
                     self.io_events.remove(&token);
                 }
             }
-
-            if let Ok(elapsed) = now.elapsed() {
-                if elapsed.as_secs() >= 1 {
-                    worker.check_live_processes();
-                    match upgrader.try_wait() {
-                        Ok(Some(status)) => {
-                            process_output(upgrader);
-                            if status.success() {
-                                info!(
-                                    "upgrade process terminated successfully. start upgrade pid [{}]",
-                                    upgrader.id()
-                                );
-
-                                return Ok(true);
-                            } else {
-                                warn!("upgrader has not terminated normally");
-                                return Ok(false);
-                            }
-                        }
-                        Ok(None) => {
-                            if let Ok(elapsed) = upgrade_timeout.elapsed() {
-                                if elapsed.as_secs() > worker.config.upgrader_timeout {
-                                    // timeout upgrade
-                                    if let Err(e) = upgrader.kill() {
-                                        warn!(
-                                            "fail kill upgrader process pid [{}]. caused by: {}",
-                                            upgrader.id(),
-                                            e
-                                        );
-                                    }
-                                    warn!(
-                                        "upgrader process timeout. kill upgrader process pid [{}]",
-                                        upgrader.id()
-                                    );
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("upgrade process terminated abnormally. caused by: {}", e);
-                            return Ok(false);
-                        }
-                    }
-                    now = time::SystemTime::now();
-                }
-            }
+            worker.check_live_processes();
         }
     }
 
     pub fn wait_process_io(&mut self, worker: &mut Worker, secs: u64) -> Result<()> {
         let mut events = Events::with_capacity(1024);
-        let now = time::SystemTime::now();
-        let timeout = Some(time::Duration::from_secs(secs));
-        loop {
-            match self.poll.poll(&mut events, timeout) {
+        let grace = time::Duration::from_secs(secs);
+        let start = time::Instant::now();
+        // This grace period also runs *after* the termination flag is raised.
+        while let Some(remaining) = grace.checked_sub(start.elapsed()) {
+            match self.poll.poll(&mut events, Some(remaining)) {
                 Ok(()) => {
-                    if events.is_empty() {
-                        return Ok(());
-                    }
                     for event in &events {
                         let token = event.token();
                         if self.process_log_event(worker, token)? {
                             self.io_events.remove(&token);
                         }
-                        if self.io_events.is_empty() {
-                            return Ok(());
-                        }
-                    }
-                    if let Ok(elapsed) = now.elapsed() {
-                        if elapsed.as_secs() >= secs {
-                            return Ok(());
-                        }
-                    } else {
-                        return Ok(());
                     }
                 }
-                Err(e) => {
-                    if let Ok(_var) = env::var(format!("{}_HANDLE_SIGNAL", APP_NAME_UPPER)) {
-                        exit(-1);
-                    }
-                    return Err(Error::new(e));
-                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
             }
         }
+        Ok(())
     }
 }

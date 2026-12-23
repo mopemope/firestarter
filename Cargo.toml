@@ -4,27 +4,23 @@ version = "0.3.3"
 authors = ["mopemope <yutaka.matsubara@gmail.com>"]
 description = "A process and shared socket manager"
 keywords = ["socket", "process-manager", "systemd", "socketactivation"]
-homepage = "https://github.com/mopemope/firestarter"
 repository = "https://github.com/mopemope/firestarter"
 readme = "README.md"
 license = "MIT/Apache-2.0"
 exclude = ["demo"]
 edition = "2018"
+rust-version = "1.85"
 
 [dependencies]
-clap = "4"
-anyhow = "1.0.19"
-regex = "1.2"
-lazy_static = "1.2"
-log = "0.4"
+clap = "4.6"
+anyhow = "1.0.100"
+log = "0.4.29"
 env_logger = "0.11"
-libc = "0.2"
-toml = "0.5.3"
-mio = { version = "1", features = ["os-ext"] }
-serde = "1.0.88"
-serde_derive = "1.0.88"
-serde_json = "1.0"
-nix = { version = "0.31", features = ["process", "signal", "socket", "net"] }
-chrono = "0.4.2"
-glob = "0.3"
-nom = "4.2"
+libc = "0.2.186"
+toml = { version = "1.2", default-features = false, features = ["parse", "serde", "std"] }
+mio = { version = "1.2", features = ["os-ext"] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+nix = { version = "0.32", features = ["process", "signal", "socket", "net"] }
+jiff = { version = "1.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+nom = "8"

@@ -4,16 +4,11 @@ use crate::config::parse_config;
 use crate::daemon::Daemon;
 use anyhow::{Context, Result};
 use clap::{Arg, Command};
-use lazy_static::lazy_static;
+use std::sync::LazyLock;
 use std::{env, path};
 
-lazy_static! {
-    pub static ref SOCK_PATH: path::PathBuf = {
-        let mut dir = env::temp_dir();
-        dir.push(format!("{}-control.socket", get_app_name()));
-        dir
-    };
-}
+pub static SOCK_PATH: LazyLock<path::PathBuf> =
+    LazyLock::new(|| env::temp_dir().join(format!("{}-control.socket", get_app_name())));
 
 fn socket_arg(sock_path: &'static str) -> Arg {
     Arg::new("socket-path")
@@ -25,13 +20,7 @@ fn socket_arg(sock_path: &'static str) -> Arg {
 }
 
 fn make_app() -> Result<Command> {
-    // clap 4 requires the strings baked into the CLI (defaults, choices) to
-    // be 'static; the app name path is computed once, so leak a copy.
-    let sock_path = SOCK_PATH
-        .to_str()
-        .context("failed get sock path")?
-        .to_owned();
-    let sock_path: &'static str = Box::leak(sock_path.into_boxed_str());
+    let sock_path = SOCK_PATH.to_str().context("failed get sock path")?;
     let app = Command::new(APP_NAME)
         .version(env!("CARGO_PKG_VERSION"))
         .subcommand_required(true)

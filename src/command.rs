@@ -1,7 +1,7 @@
 use anyhow::{Error, Result};
 use log::{debug, warn};
 use nix::unistd::getpid;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json;
 use std::io::{BufRead, BufReader, Write};
 use std::ops::Add;
@@ -129,6 +129,7 @@ impl ToString for ListResponse {
 
 pub fn read_daemon_command(stream: &mut UnixStream) -> Result<DaemonCommand> {
     let pid = getpid();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let _len = reader.read_line(&mut line)?;
@@ -147,6 +148,7 @@ pub fn read_daemon_command(stream: &mut UnixStream) -> Result<DaemonCommand> {
 
 pub fn read_command(stream: &UnixStream) -> Result<CtrlCommand> {
     let pid = getpid();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     let _len = reader.read_line(&mut line)?;
@@ -163,7 +165,11 @@ pub fn read_command(stream: &UnixStream) -> Result<CtrlCommand> {
     }
 }
 
-pub fn send_ctrl_command(sock_path: &str, cmd: &CtrlCommand) -> Result<CommandResponse> {
+pub fn send_ctrl_command(
+    sock_path: &str,
+    cmd: &CtrlCommand,
+    interrupted: &std::sync::atomic::AtomicBool,
+) -> Result<CommandResponse> {
     if path::Path::new(sock_path).exists() {
         let pid = getpid();
         debug!("send command to {}. pid [{}]", sock_path, pid);
@@ -173,12 +179,30 @@ pub fn send_ctrl_command(sock_path: &str, cmd: &CtrlCommand) -> Result<CommandRe
         stream.write_all(b"\n")?;
         stream.flush()?;
         debug!("sended ctrl command {:?}. pid [{}]", cmd, pid);
+        // An upgrade can legitimately wait indefinitely for a manual ACK.
+        // Periodically check for daemon shutdown without imposing an ACK deadline.
+        stream.set_read_timeout(Some(std::time::Duration::from_millis(200)))?;
         let mut reader = BufReader::new(&stream);
-        let mut line = String::new();
-        debug!("wait receive command response. pid [{}]", pid);
-        let _len = reader.read_line(&mut line)?;
-        debug!("received response {}. pid [{}]", line, pid);
-        let res = serde_json::from_str(&line)?;
+        let mut line = Vec::new();
+        loop {
+            anyhow::ensure!(
+                !interrupted.load(std::sync::atomic::Ordering::Relaxed),
+                "daemon is stopping"
+            );
+            match reader.read_until(b'\n', &mut line) {
+                Ok(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let res = serde_json::from_slice(&line)?;
         Ok(res)
     } else {
         Err(anyhow::format_err!("require sock path"))
@@ -208,9 +232,9 @@ pub fn send_daemon_command(sock_path: &str, cmd: &DaemonCommand) -> Result<Box<d
     if let Ok(res @ ListResponse { .. }) = serde_json::from_str(&line) {
         Ok(Box::new(res))
     } else {
-        match serde_json::from_str(&line)? {
-            res @ CommandResponse { .. } => Ok(Box::new(res)),
-        }
+        let res: CommandResponse = serde_json::from_str(&line)?;
+        anyhow::ensure!(matches!(res.status, Status::Ok), "{}", res.message);
+        Ok(Box::new(res))
     }
 }
 
@@ -241,6 +265,7 @@ pub fn send_daemon_list_command(
     let response: Vec<CommandResponse> = serde_json::from_str(&line)?;
     let mut result: Vec<Box<dyn ToString>> = Vec::new();
     for res in response {
+        anyhow::ensure!(matches!(res.status, Status::Ok), "{}", res.message);
         result.push(Box::new(res));
     }
     Ok(result)

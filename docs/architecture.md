@@ -14,11 +14,11 @@ firestarter run            (daemon; src/daemon.rs)
  └─ monitor process [w2] ...
 ```
 
-- **Daemon** (`Daemon::run`): parses config, forks one *monitor* per `[worker]` table, then loops
+- **Daemon** (`Daemon::run`): binds the daemon control socket, then forks one *monitor* per `[worker]` table, then loops
   (`Daemon::wait`, mio poll, 1 s tick) serving the daemon control socket. The loop ends when no monitors
-  remain or after a `stop` command.
+  remain, after a `stop` command, or on SIGTERM/SIGINT/SIGQUIT.
 - **Monitor** (`MonitorProcess::spawn` -> `start_monitoring`, runs in the forked child): closes fds 3..127,
-  binds the shared sockets, opens its own control socket, spawns the worker processes, then runs `Monitor::start`
+  binds the shared sockets, uses the inherited per-group control socket, spawns the worker processes, then runs `Monitor::start`
   (mio poll, 1 s timeout) which pumps stdout/stderr into log files, serves control commands, and respawns dead
   workers according to `restart` / `giveup`.
 - **Worker processes**: plain children of the monitor. They inherit the shared socket fds and find them via env.
@@ -26,10 +26,10 @@ firestarter run            (daemon; src/daemon.rs)
   introduce threads before `fork`.
 
 ### Startup order inside a monitor (order matters)
-1. install signal handlers, optional `warmup_delay` sleep
-2. `close_fds()` (3..127)
-3. bind each `socket_address` (`ListenFd`, backlog 128) -> raw fds
-4. bind the per-worker control socket (backlog 1)
+1. the daemon binds the per-group control socket before forking and owns its pathname
+2. the child installs its signal handlers, restores the signal mask and waits for `warmup_delay`
+3. close inherited fds 3..127 except the control socket and place it immediately above the shared fd range
+4. bind each `socket_address` (backlog 128), starting at fd 3
 5. export env for workers (below), create `Monitor`
 6. if there are no sockets or `start_immediate`: spawn workers now; otherwise wait for the first client
    connection on a shared socket (`wait_activate_socket`) and spawn then
@@ -38,11 +38,11 @@ firestarter run            (daemon; src/daemon.rs)
 ### Environment given to workers
 | Variable | Meaning |
 |---|---|
-| `LISTEN_FDS` | number of shared sockets (systemd protocol; fds are allocated after step 2, so normally start at 3) |
+| `LISTEN_FDS` | number of shared sockets (systemd protocol; fds are allocated after step 3, so normally start at 3) |
 | `<BASE>_FD_COUNT`, `<BASE>_FD_<i>` | same count, and the i-th fd number |
 | `<BASE>_SOCK_FD`, `<BASE>_SOCK_PATH` | monitor control socket fd / path (workers use it for manual ack) |
 | `<BASE>_MASTER_PID` | monitor pid |
-| `<BASE>_WATCH_FILE` | only if `live_check_timeout > 0`; worker must touch it periodically |
+| `<BASE>_WATCH_FILE` | only if `live_check_timeout > 0`; worker must touch it periodically. The legacy FIRESTARTER_WATCH_FILE alias is also exported |
 | `environments = [...]` from config | user env, applied first (extras above win on conflict) |
 
 `<BASE>` is `environment_base_name` (default `FIRESTARTER`).
@@ -67,7 +67,7 @@ client ◀────response───── daemon ◀──CommandResponse─
   The CLI accepts `start stop inc dec upgrade killall status restart` only (`Command::from_str`); `ack` is sent by workers.
 - Responses: `ctrl_worker` -> one `CommandResponse { status: "ok"|"error", command, pid, message }`;
   `status` and `stop` -> JSON array of `CommandResponse` (one per worker); `list` -> `ListResponse { pid, workers }`.
-- `stop` = send `worker:stop` to every worker group, then `monitor:stop`, then kill leftovers, then the daemon exits.
+- `stop` = send `worker:stop` to every worker group, then signal and reap each monitor. Monitors clean up workers before exit.
 - `worker:ack` never gets a response (the monitor ignores it outside an upgrade).
 - The wire names are pinned by `command::test_command_wire_format`; changing them breaks workers that ack manually.
 
@@ -78,7 +78,7 @@ client ◀────response───── daemon ◀──CommandResponse─
   respawn *spawn errors* (e.g. exec fails; a worker that starts then dies does not count); 0 = never give up.
 - `inc` / `dec`: change `numprocesses` by one. `dec` is a no-op at 1.
 - `stop`: runs `exec_stop` if configured, otherwise sends the signal (default SIGTERM) to every worker; then
-  drains IO for 1 s. `restart` = stop, kill stragglers, spawn `numprocesses` new ones.
+  drains IO for up to 1 s. An explicit stop suspends automatic respawn and tracks the old workers separately until they exit. `restart` = stop, kill stragglers, spawn `numprocesses` new ones.
 - `upgrade` (zero-downtime swap) — first runs `upgrader` if `run_upgrader == OnUpgrade` (abort on non-zero
   exit or after `upgrader_timeout`), then by `ack`:
   - `timer`: spawn new workers, sleep `ack_timeout`; new workers that already died are "failed" and keep one old
@@ -88,7 +88,7 @@ client ◀────response───── daemon ◀──CommandResponse─
   - `none`: stop old workers (as in `stop`), then spawn new ones (brief downtime).
 - Upgrade is skipped (returns empty pid lists) when the worker group is not active.
 - `auto_upgrade`: daemon checks every second whether the `exec_start` binary's path/mtime changed and, if so,
-  sends `worker:upgrade`. `upgrader_active_sec`: daemon runs the upgrader every N seconds and upgrades on success.
+  sends `worker:upgrade`. `upgrader_active_sec`: daemon runs the upgrader every N seconds after the preceding attempt completes and upgrades on success. Upgrader and exec_stop output stream to the invoking daemon’s stdout/stderr.
 - `live_check_timeout`: monitor kills workers whose watch file mtime is older than the timeout (checked ~every 1 s).
 
 ### Monitor exit codes (as seen by the daemon, `MonitorProcess::try_wait`)
@@ -100,8 +100,8 @@ Death by any other signal -> treated like 255 (respawned).
 
 | File | Responsibility |
 |---|---|
-| `main.rs`, `cmdline.rs` | entry point; clap 2 CLI (`run list stop status ctrl`), default socket paths |
-| `config.rs` | TOML -> `WorkerConfig` (serde defaults), command-line tokenizer (nom 4 macros: quoting, `$VAR`) |
+| `main.rs`, `cmdline.rs` | entry point; clap 4 CLI (`run list stop status ctrl`), default socket paths |
+| `config.rs` | TOML -> `WorkerConfig` (serde defaults), command-line tokenizer (nom 8 parsers for quoting and `$VAR`) |
 | `daemon.rs` | daemon loop, forwarding commands to monitors, upgrade/upgrader scheduling |
 | `monitor.rs` | `MonitorProcess` (fork + setup, runs in daemon) and `Monitor` (event loop, runs in child) |
 | `worker.rs` | worker group state machine: run/inc/dec/stop/restart/upgrade/health check |
@@ -115,16 +115,9 @@ Death by any other signal -> treated like 255 (respawned).
 | `app.rs`, `utils.rs` | app name / env override, small helpers |
 | `demo/` | separate crate, zero external dependencies; std-only sample worker (LISTEN_FDS handoff + manual ack); excluded from the package |
 
-## 5. Known quirks (read before "fixing")
+## 5. Error handling and compatibility
 
-- `exec_start`'s first token must be an absolute path or a path relative to `working_directory`. There is **no
-  `PATH` lookup**; `reloader::cmd_path` canonicalizes and `unwrap()`s, so a bare `sleep` panics the daemon at start.
-- Config errors (bad TOML, bad command line, bad log spec) `panic!`/`expect` instead of returning errors
-  (`config.rs`, `logs.rs`).
-- `MonitorProcess::try_wait` calls `waitpid(None, WNOHANG)` (any child) inside a per-monitor loop, so with several
-  worker groups an exit can be attributed to the wrong monitor.
-- Debug builds run fine since the `nix` 0.31 upgrade (the old nix 0.17 `offset_of!` debug abort is gone; the
-  upgrade touched `sock.rs`, `monitor.rs`, `daemon.rs`).
-- Signal handlers communicate via `env::set_var("<APP>_HANDLE_SIGNAL", ..)` and the poll loop checks it afterwards.
-  Not async-signal-safe; keep handlers minimal.
-- `nom 4` triggers a future-incompatibility warning; the tokenizer in `config.rs` is the only user.
+- Both executable lookup and worker launch resolve `exec_start` against `working_directory`. Configuration and CLI errors produce a diagnostic and a nonzero status.
+- Each monitor is reaped by its own PID. Signal handlers set atomic flags, and shutdown waits without respawning exiting monitors.
+- Size rotation numbers backups from 1. Timed rotation uses Jiff for UTC/local calendar time and retains matching timestamped files. Local midnight follows timezone transitions.
+- The build requires Rust 1.85 or newer. The project checks the lockfile on the minimum toolchain and on stable, beta and nightly Rust.

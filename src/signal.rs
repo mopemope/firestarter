@@ -1,6 +1,6 @@
 use anyhow::{Error, Result};
 use libc;
-use serde_derive::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 
 use crate::utils::cvt;
