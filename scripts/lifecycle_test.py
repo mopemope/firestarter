@@ -37,6 +37,11 @@ def request(path, body, response=True):
                 return json.loads(f.readline())
 
 
+def install_sleep_worker(path):
+    path.write_text('#!/bin/sh\n: > "$0.ready"\nexec /bin/sleep "$@"\n')
+    path.chmod(0o755)
+
+
 def exists(pid):
     try:
         os.kill(pid, 0)
@@ -191,9 +196,10 @@ class DaemonTest(unittest.TestCase):
 
     def test_failed_replacement_keeps_serving_old_worker(self):
         executable = self.root / "local-sleep"
-        executable.symlink_to("/bin/sleep")
+        install_sleep_worker(executable)
         self.start(f'[w]\nworking_directory = "{self.root}"\nexec_start = "local-sleep 120"')
         monitor, old = self.status("w")
+        eventually(Path(str(executable) + ".ready").exists)
         executable.unlink()
         self.assertNotEqual(self.cli("ctrl", "w", "upgrade", check=False).returncode, 0)
         self.assertEqual(self.status("w"), (monitor, old))
@@ -202,13 +208,14 @@ class DaemonTest(unittest.TestCase):
 
     def test_respawn_retries_a_temporarily_missing_executable(self):
         executable = self.root / "service"
-        executable.symlink_to("/bin/sleep")
+        install_sleep_worker(executable)
         self.start(f'[w]\nexec_start = "{executable} 120"\nrestart = "always"\ngiveup = 8')
         _, old = self.status("w")
+        eventually(Path(str(executable) + ".ready").exists)
         executable.unlink()
         os.kill(old[0], signal.SIGTERM)
         eventually(lambda: not self.status("w")[1])
-        executable.symlink_to("/bin/sleep")
+        install_sleep_worker(executable)
         new = eventually(lambda: self.status("w")[1])
         self.assertNotEqual(new, old)
         self.stop()
