@@ -2,7 +2,7 @@
 
 [![crates.io](https://img.shields.io/crates/v/firestarter.svg)](https://crates.io/crates/firestarter)
 [![Patreon](https://img.shields.io/badge/patreon-become%20a%20patron-red.svg)](https://www.patreon.com/mopemope)
-[![Build Status](https://travis-ci.org/mopemope/firestarter.svg?branch=master)](https://travis-ci.org/mopemope/firestarter)
+[![Rust CI](https://github.com/mopemope/firestarter/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/mopemope/firestarter/actions/workflows/ci.yml)
 
 Firestarter is a simple process and shared socket manager, it is designed like [circus][] and [einhorn][], but lightweight and faster.
 

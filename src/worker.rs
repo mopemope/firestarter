@@ -1,18 +1,13 @@
 use crate::config::{AckKind, RestartStrategy, RunUpgrader, WorkerConfig};
 use crate::logs::LogFile;
 use crate::monitor::{Monitor, OutputKind};
-use crate::process::{
-    output_stderr_log, output_stdout_log, process_exited, run_exec_stop, run_upgrader, Process,
-};
+use crate::process::{process_exited, HelperProcess, Process};
 use crate::signal::{Signal, SignalSend};
 use anyhow::Result;
-use chrono::{DateTime, Duration, Utc};
 use log::{debug, info, warn};
 use nix::unistd::getpid;
 use std::collections::HashMap;
-use std::ops::Sub;
-use std::os::unix::io::AsRawFd;
-use std::{io, thread, time};
+use std::{io, time};
 
 // #[derive(Debug)]
 pub struct Worker<'a> {
@@ -20,32 +15,29 @@ pub struct Worker<'a> {
     pub name: &'a str,
     pub config: &'a WorkerConfig,
     pub processes: Vec<Process<'a>>,
+    retiring: Vec<Process<'a>>,
     pub stdout_log: Option<Box<dyn io::Write>>,
     pub stderr_log: Option<Box<dyn io::Write>>,
     pub active: bool,
     pub num_processes: u64,
     extra_env: Vec<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    started_at: Option<DateTime<Utc>>,
+    started_at: Option<time::Instant>,
 }
 
 impl<'a> Worker<'a> {
     pub fn new(name: &'a str, config: &'a WorkerConfig) -> Self {
         let num_processes = config.numprocesses;
-        let now = Utc::now();
         Worker {
             id: 0,
             name,
             config,
             processes: Vec::new(),
+            retiring: Vec::new(),
             stdout_log: None,
             stderr_log: None,
             active: false,
             num_processes,
             extra_env: Vec::new(),
-            created_at: now,
-            updated_at: now,
             started_at: None,
         }
     }
@@ -55,18 +47,53 @@ impl<'a> Worker<'a> {
     }
 
     fn get_log_writer(s: &str) -> Result<Box<dyn io::Write>> {
-        let mut log: LogFile = s.parse().unwrap();
+        let mut log: LogFile = s.parse()?;
         log.open()?;
         Ok(Box::new(log))
     }
 
     pub fn run(&mut self, monitor: &mut Monitor) -> Result<Vec<u32>> {
         let pid = getpid();
-        debug!(
-            "prepare [{}] worker. created [{}] pid [{}]",
-            self.name, self.created_at, pid
-        );
+        debug!("prepare [{}] worker. pid [{}]", self.name, pid);
         let mut res = Vec::new();
+        info!("start [{}] worker. pid [{}]", self.name, pid);
+        let num = (self.num_processes as usize).saturating_sub(self.processes.len());
+        info!(
+            "spawn [{}] {} processes wait. pid [{}]",
+            self.name, num, pid
+        );
+        for _ in 0..num {
+            let pid = self.run_process(monitor)?;
+            res.push(pid);
+        }
+        self.started_at = Some(time::Instant::now());
+        self.active = true;
+        Ok(res)
+    }
+
+    pub fn inc(&mut self, monitor: &mut Monitor) -> Result<u32> {
+        let pid = getpid();
+        info!("inc [{}] worker. pid [{}]", self.name, pid);
+        let child = self.run_process(monitor)?;
+        self.active = true;
+        self.started_at.get_or_insert_with(time::Instant::now);
+        self.num_processes += 1;
+        Ok(child)
+    }
+
+    pub fn dec(&mut self, signal: Signal) -> Result<u32> {
+        let pid = getpid();
+        if self.num_processes > 1 {
+            info!("dec [{}] worker. pid [{}]", self.name, pid);
+            let child = self.signal_one_process(signal)?;
+            self.num_processes -= 1;
+            Ok(child)
+        } else {
+            Ok(0)
+        }
+    }
+
+    pub fn run_process(&mut self, monitor: &mut Monitor) -> Result<u32> {
         if self.stdout_log.is_none() {
             if let Some(ref s) = self.config.stdout_log {
                 let w = Worker::get_log_writer(s)?;
@@ -81,57 +108,15 @@ impl<'a> Worker<'a> {
             }
         }
 
-        info!("start [{}] worker. pid [{}]", self.name, pid);
-        let mut num: usize = self.num_processes as usize;
-        num -= self.processes.len();
-        info!(
-            "spawn [{}] {} processes wait. pid [{}]",
-            self.name, num, pid
-        );
-        for _ in 0..num {
-            let pid = self.run_process(monitor)?;
-            res.push(pid);
-        }
-        let now = Utc::now();
-        self.updated_at = now;
-        self.started_at = Some(now);
-        self.active = true;
-        Ok(res)
-    }
-
-    pub fn inc(&mut self, monitor: &mut Monitor) -> Result<u32> {
-        let pid = getpid();
-        info!("inc [{}] worker. pid [{}]", self.name, pid);
-        self.num_processes += 1;
-        info!("spawn processes. pid [{}]", pid);
-        self.run_process(monitor)
-    }
-
-    pub fn dec(&mut self, signal: Signal) -> Result<u32> {
-        let pid = getpid();
-        if self.num_processes > 1 {
-            info!("dec [{}] worker. pid [{}]", self.name, pid);
-            self.num_processes -= 1;
-            info!("kill processes. pid [{}]", pid);
-            self.signal_one_process(signal)
-        } else {
-            Ok(0)
-        }
-    }
-
-    pub fn run_process(&mut self, monitor: &mut Monitor) -> Result<u32> {
         match self.spawn_process() {
             Ok(mut p) => {
                 if let Some(ref mut child) = p.child() {
-                    if self.stdout_log.is_some() {
-                        let stdout = child.stdout.as_ref().unwrap().as_raw_fd();
-                        monitor.watch_io(stdout, OutputKind::StdOut)?;
-                    };
-
-                    if self.stderr_log.is_some() {
-                        let stderr = child.stderr.as_ref().unwrap().as_raw_fd();
-                        monitor.watch_io(stderr, OutputKind::StdErr)?;
-                    };
+                    if let Some(stdout) = child.stdout.take() {
+                        monitor.watch_io(stdout.into(), OutputKind::StdOut)?;
+                    }
+                    if let Some(stderr) = child.stderr.take() {
+                        monitor.watch_io(stderr.into(), OutputKind::StdErr)?;
+                    }
                 }
                 info!("spawned process {}", p.process_name());
                 let pid = p.pid().unwrap();
@@ -164,12 +149,17 @@ impl<'a> Worker<'a> {
     }
 
     pub fn health_check(&mut self) -> (usize, usize) {
+        self.retiring.retain_mut(|p| p.try_wait().is_none());
         if self.processes.is_empty() {
             self.started_at = None;
             return (0, 0);
         }
 
-        let restarter = self.config.restart;
+        let restarter = if self.active {
+            self.config.restart
+        } else {
+            RestartStrategy::None
+        };
         let respawn = &mut 0;
         let mut i = 0;
         while i != self.processes.len() {
@@ -235,18 +225,13 @@ impl<'a> Worker<'a> {
     }
 
     pub fn signal_one_process(&mut self, signal: Signal) -> Result<u32> {
-        let mut ret = 0;
-        if let Some(mut p) = self.processes.pop() {
-            if let Some(pid) = p.pid() {
-                ret = pid;
-                if let Err(e) = pid.signal(signal) {
-                    warn!("fail send signal process. caused by: {}", e);
-                } else {
-                    info!("send signal process. pid [{}]", pid);
-                }
-            }
-        }
-        Ok(ret)
+        let Some(p) = self.processes.last_mut() else {
+            return Ok(0);
+        };
+        let pid = p.pid().unwrap();
+        pid.signal(signal)?;
+        self.retiring.push(self.processes.pop().unwrap());
+        Ok(pid)
     }
 
     fn kill_process(p: &mut Process) -> Option<u32> {
@@ -265,19 +250,19 @@ impl<'a> Worker<'a> {
     pub fn kill(&mut self) -> Result<Vec<u32>> {
         debug!("kill worker processes {}", self.processes.len());
         let mut res = Vec::new();
+        self.processes.append(&mut self.retiring);
         while let Some(ref mut p) = self.processes.pop() {
             if let Some(pid) = Worker::kill_process(p) {
                 res.push(pid);
             }
             p.wait();
         }
-        self.updated_at = Utc::now();
         Ok(res)
     }
 
     pub fn signal_all(&mut self, sig: Signal) -> Result<Vec<u32>> {
         let mut pids: Vec<u32> = Vec::new();
-        for p in &mut self.processes {
+        for p in self.processes.iter_mut().chain(&mut self.retiring) {
             let pid = p.pid().unwrap();
             debug!("send signal {:?}. {}", sig, p.process_name());
             if let Err(e) = pid.signal(sig) {
@@ -292,38 +277,6 @@ impl<'a> Worker<'a> {
         }
         debug!("sended signal pid {:?}", pids);
         Ok(pids)
-    }
-
-    pub fn signal_and_wait(&mut self, sig: Signal) -> Result<Vec<u32>> {
-        let mut pids: Vec<u32> = Vec::new();
-        while let Some(ref mut p) = self.processes.pop() {
-            let pid = p.pid().unwrap();
-            debug!("send signal {:?}. {}", sig, p.process_name());
-            if let Err(e) = pid.signal(sig) {
-                warn!(
-                    "fail send signal {:?} to pid [{}]. caused by: {}",
-                    sig, pid, e
-                );
-            } else {
-                info!("send signal {:?} to pid [{}]", sig, pid);
-                pids.push(pid);
-            };
-            p.wait();
-        }
-        debug!("sended signal pid {:?}", pids);
-        Ok(pids)
-    }
-
-    pub fn cleanup_process(&mut self, p: &mut Process) -> Result<()> {
-        if let Some(ref mut p) = p.child() {
-            if let Some(ref mut writer) = self.stdout_log {
-                output_stdout_log(p, writer)?;
-            }
-            if let Some(ref mut writer) = self.stderr_log {
-                output_stderr_log(p, writer)?;
-            }
-        }
-        Ok(())
     }
 
     fn move_old_process(&mut self) -> Vec<Process<'a>> {
@@ -354,6 +307,15 @@ impl<'a> Worker<'a> {
         Ok(new)
     }
 
+    fn start_replacements(&mut self, monitor: &mut Monitor) -> Result<Vec<Process<'a>>> {
+        let old = self.move_old_process();
+        if let Err(err) = self.spawn_upgrade_processes(monitor) {
+            self.processes = old;
+            return Err(err);
+        }
+        Ok(old)
+    }
+
     fn run_timer_ack(
         &mut self,
         monitor: &mut Monitor,
@@ -361,23 +323,21 @@ impl<'a> Worker<'a> {
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let mut old = Vec::new();
         let self_pid = getpid();
-        let mut old_processes = self.move_old_process();
-        self.spawn_upgrade_processes(monitor)?;
+        let mut old_processes = self.start_replacements(monitor)?;
         info!(
             "upgrading. wait ack [{:?}] [{}] worker. pid [{}]",
             self.config.ack, self.name, self_pid
         );
-        let timeout = time::Duration::from_secs(self.config.ack_timeout);
-        thread::sleep(timeout);
+        if let Err(e) = crate::monitor::wait_delay(self.config.ack_timeout) {
+            self.retiring.append(&mut old_processes);
+            return Err(e);
+        }
         // check new process ACK'd
         let mut failed = 0;
         let mut i = 0;
         while i != self.processes.len() {
             if process_exited(&mut self.processes[i]) {
                 let mut p = self.processes.remove(i);
-                if let Err(e) = self.cleanup_process(&mut p) {
-                    warn!("fail cleanup process {}. caused by {}", p.process_name(), e);
-                }
                 info!("exited process {}", p.process_name(),);
                 failed += 1;
             } else {
@@ -385,13 +345,9 @@ impl<'a> Worker<'a> {
             }
         }
 
-        while failed > 0 {
-            if let Some(p) = old_processes.pop() {
-                // do not terminate old process
-                self.processes.push(p);
-                failed -= 1;
-            }
-        }
+        let keep = failed.min(old_processes.len());
+        self.processes
+            .extend(old_processes.drain(old_processes.len() - keep..));
 
         for p in &mut old_processes {
             if let Some(pid) = p.pid() {
@@ -420,15 +376,21 @@ impl<'a> Worker<'a> {
     ) -> Result<(Vec<u32>, Vec<u32>)> {
         let mut old = Vec::new();
         let self_pid = getpid();
-        let mut old_processes = self.move_old_process();
-        self.spawn_upgrade_processes(monitor)?;
+        let mut old_processes = self.start_replacements(monitor)?;
         info!(
             "upgrading. wait ack [{:?}] [{}] worker. pid [{}]",
             self.config.ack, self.name, self_pid
         );
         let mut tmp: Vec<Process> = Vec::with_capacity(old_processes.len());
         while !old_processes.is_empty() {
-            let signals = monitor.wait_ack(self, signal)?;
+            let signals = match monitor.wait_ack(self, signal) {
+                Ok(signals) => signals,
+                Err(e) => {
+                    self.retiring.append(&mut old_processes);
+                    self.retiring.append(&mut tmp);
+                    return Err(e);
+                }
+            };
             debug!("receive ack. custom signals {:?}", signals);
             for ack_sig in signals {
                 if let Some(mut p) = old_processes.pop() {
@@ -440,13 +402,10 @@ impl<'a> Worker<'a> {
                     }
                 }
             }
-            let mut failed = self.num_processes as usize - self.processes.len();
-            while failed > 0 {
-                if let Some(p) = old_processes.pop() {
-                    self.processes.push(p);
-                    failed -= 1;
-                }
-            }
+            let failed = (self.num_processes as usize).saturating_sub(self.processes.len());
+            let keep = failed.min(old_processes.len());
+            self.processes
+                .extend(old_processes.drain(old_processes.len() - keep..));
         }
 
         monitor.wait_process_io(self, 1)?;
@@ -507,8 +466,11 @@ impl<'a> Worker<'a> {
 
         if self.config.run_upgrader == RunUpgrader::OnUpgrade {
             if let Some(ref _upgrader) = self.config.upgrader {
-                let mut proc = run_upgrader(&self.config.upgrader_cmd)?;
-                if !monitor.wait_on_upgrader(self, &mut proc)? {
+                let mut proc = HelperProcess::spawn(
+                    &self.config.upgrader_cmd,
+                    Some(self.config.upgrader_timeout),
+                )?;
+                if !monitor.wait_on_helper(self, &mut proc)? {
                     return Err(anyhow::format_err!("upgrade process terminated abnormally"));
                 }
             }
@@ -520,7 +482,6 @@ impl<'a> Worker<'a> {
             AckKind::None => self.run_no_ack(monitor, signal)?,
         };
 
-        self.updated_at = Utc::now();
         info!(
             "success upgrade [{}] worker. new_pid {:?} old_pid {:?}. pid [{}]",
             self.name, result.0, result.1, self_pid
@@ -528,13 +489,10 @@ impl<'a> Worker<'a> {
         Ok(result)
     }
 
-    pub fn uptime(&mut self) -> Duration {
-        if let Some(start) = self.started_at {
-            let now = Utc::now();
-            now.sub(start)
-        } else {
-            Duration::zero()
-        }
+    pub fn uptime(&self) -> time::Duration {
+        self.started_at
+            .map(|start| start.elapsed())
+            .unwrap_or_default()
     }
 
     pub fn check_live_processes(&mut self) {
@@ -552,45 +510,33 @@ impl<'a> Worker<'a> {
         }
     }
 
-    pub fn stop_processes(&mut self, monitor: &mut Monitor, signal: Signal) -> Result<Vec<u32>> {
-        let mut old_pid = Vec::new();
-        if self.processes.is_empty() {
-            return Ok(old_pid);
+    pub fn stop(&mut self, monitor: &mut Monitor, signal: Signal) -> Result<Vec<u32>> {
+        let pids = self.stop_processes(monitor, signal)?;
+        self.retiring.append(&mut self.processes);
+        self.active = false;
+        Ok(pids)
+    }
+
+    fn stop_processes(&mut self, monitor: &mut Monitor, signal: Signal) -> Result<Vec<u32>> {
+        if self.processes.is_empty() && self.retiring.is_empty() {
+            return Ok(Vec::new());
         }
-        if self.config.exec_stop_cmd.is_empty() {
-            for p in &mut self.processes {
-                if let Some(pid) = p.pid() {
-                    info!("send terminate signal {:?} {}", signal, p.process_name());
-                    pid.signal(signal)?;
-                    old_pid.push(pid);
-                }
-            }
-            monitor.wait_process_io(self, 1)?;
+        let pids = if self.config.exec_stop_cmd.is_empty() {
+            self.signal_all(signal)?
         } else {
-            for p in &mut self.processes {
-                if let Some(pid) = p.pid() {
-                    old_pid.push(pid);
-                }
-            }
-
-            let stopper = run_exec_stop(&self.config.exec_stop_cmd)?;
-            monitor.wait_process_io(self, 1)?;
-            let pid = stopper.id();
-            let output = stopper.wait_with_output()?;
-            let code = output.status.code();
-            info!("exec stop process exit code {:?}. pid [{}]", code, pid);
-            let buf = String::from_utf8(output.stdout).unwrap();
-            if !buf.is_empty() {
-                info!("exec stop process stdout. pid [{}]\n{}", pid, buf);
-            }
-
-            let buf = String::from_utf8(output.stderr).unwrap();
-            if !buf.is_empty() {
-                info!("exec stop process stderr. pid [{}]\n{}", pid, buf);
-            }
-        }
-
-        Ok(old_pid)
+            let mut helper = HelperProcess::spawn(&self.config.exec_stop_cmd, None)?;
+            anyhow::ensure!(
+                monitor.wait_on_helper(self, &mut helper)?,
+                "exec_stop exited unsuccessfully"
+            );
+            self.processes
+                .iter_mut()
+                .chain(&mut self.retiring)
+                .filter_map(|p| p.pid())
+                .collect()
+        };
+        monitor.wait_process_io(self, 1)?;
+        Ok(pids)
     }
 
     pub fn restart(
@@ -621,7 +567,6 @@ impl<'a> Worker<'a> {
             info!("exited old process {}", p.process_name());
         }
         self.spawn_upgrade_processes(monitor)?;
-        self.updated_at = Utc::now();
         let new_pid = self.process_pid();
         info!(
             "success restart [{}] worker. new_pid {:?} old_pid {:?}. pid [{}]",

@@ -1,36 +1,10 @@
 use crate::config::WorkerConfig;
 use std::{io, path, time};
 
-fn is_modified(path: &path::PathBuf, current_mtime: &time::SystemTime) -> io::Result<bool> {
-    let metadata = path.metadata()?;
-    let mtime = metadata.modified()?;
-    if mtime != *current_mtime {
-        Ok(true)
-    } else {
-        Ok(false)
-    }
-}
-
-pub fn cmd_path(config: &WorkerConfig) -> path::PathBuf {
-    let cmd = &config.exec_start_cmd[0];
-    let cmd_path = path::Path::new(cmd);
-    if cmd_path.is_absolute() {
-        cmd_path.to_owned()
-    } else {
-        let base = &config.working_directory;
-        let root = path::Path::new(base).canonicalize().unwrap();
-        root.join(cmd_path).canonicalize().unwrap()
-    }
-}
-
-pub fn is_modified_cmd(
-    config: &WorkerConfig,
-    current_path: &path::PathBuf,
-    current_mtime: &time::SystemTime,
-) -> io::Result<bool> {
-    let path = cmd_path(config);
-    if *current_path != path {
-        return Ok(true);
-    }
-    is_modified(&path, current_mtime)
+pub fn executable(config: &WorkerConfig) -> io::Result<(path::PathBuf, time::SystemTime)> {
+    let path = path::Path::new(&config.working_directory)
+        .join(&config.exec_start_cmd[0])
+        .canonicalize()?;
+    let modified = path.metadata()?.modified()?;
+    Ok((path, modified))
 }

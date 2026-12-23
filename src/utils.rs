@@ -1,9 +1,9 @@
 use crate::app::get_app_name;
 use anyhow::{Error, Result};
-use chrono::Duration;
 use libc;
 use log::warn;
 use std::path::PathBuf;
+use std::time::Duration;
 use std::{env, io, time};
 
 pub trait IsMinusOne {
@@ -31,15 +31,15 @@ pub fn cvt<T: IsMinusOne>(t: T) -> Result<T> {
 
 pub fn set_nonblock(fd: libc::c_int) -> Result<()> {
     unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let flags = cvt(libc::fcntl(fd, libc::F_GETFL))?;
         cvt(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK)).map(|_| ())
     }
 }
 
 pub fn format_duration(d: &Duration) -> String {
-    let h = d.num_hours();
-    let m = d.num_minutes() % 60;
-    let s = d.num_seconds() % 60;
+    let h = d.as_secs() / 3600;
+    let m = (d.as_secs() / 60) % 60;
+    let s = d.as_secs() % 60;
     format!("{:02}:{:02}:{:02}", h, m, s)
 }
 
@@ -72,7 +72,7 @@ pub fn timeout_process(timeout: u64, name: &str, id: u64) -> Result<bool> {
 
 #[test]
 fn test_format_duration() {
-    assert_eq!("00:00:06", format_duration(&Duration::seconds(6)));
-    assert_eq!("01:02:03", format_duration(&Duration::seconds(3723)));
-    assert_eq!("25:00:00", format_duration(&Duration::hours(25)));
+    assert_eq!("00:00:06", format_duration(&Duration::from_secs(6)));
+    assert_eq!("01:02:03", format_duration(&Duration::from_secs(3723)));
+    assert_eq!("25:00:00", format_duration(&Duration::from_secs(25 * 3600)));
 }

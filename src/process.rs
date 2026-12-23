@@ -1,16 +1,13 @@
-use crate::app::APP_NAME_UPPER;
 use crate::config::WorkerConfig;
 use crate::utils::{get_process_watch_file, timeout_process};
-use libc;
 use log::{debug, error, info, warn};
-use nix::unistd::getpid;
 use std::collections::HashMap;
-use std::io::{copy, Read, Write};
+use std::io::Write;
 use std::os::unix::process::CommandExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::{fs, io, thread, time};
+use std::{fs, io, time};
 
 #[derive(Debug)]
 pub struct Process<'a> {
@@ -25,6 +22,7 @@ pub struct Process<'a> {
     uid: Option<u32>,
     gid: Option<u32>,
     watch_file: Option<PathBuf>,
+    watch_env: String,
 }
 
 impl PartialEq for Process<'_> {
@@ -58,6 +56,7 @@ impl<'a> Process<'a> {
             uid: config.uid,
             gid: config.gid,
             watch_file,
+            watch_env: format!("{}_WATCH_FILE", config.environment_base_name),
         }
     }
 
@@ -87,7 +86,7 @@ impl<'a> Process<'a> {
         let current_dir = path.as_path();
 
         // new command
-        let mut process = Command::new(&cmd[0]);
+        let mut process = Command::new(current_dir.join(cmd[0]));
         // add args
         process.args(&cmd[1..]);
         // set current dir
@@ -108,7 +107,7 @@ impl<'a> Process<'a> {
         if let Some(gid) = gid {
             process.gid(gid);
         }
-        Process::create_watch_file(name, id, watch_file, environment)?;
+        Process::create_watch_file(name, id, &self.watch_env, watch_file, environment)?;
         debug!("process cmd {:?}", cmd);
         debug!("process current_dir {:?}", current_dir);
         debug!("process environment {:?}", environment);
@@ -116,8 +115,7 @@ impl<'a> Process<'a> {
         // set environment
         process.envs(environment);
         match process.spawn() {
-            Ok(mut child) => {
-                child.try_wait()?;
+            Ok(child) => {
                 self.child = Some(child);
                 Ok(())
             }
@@ -131,6 +129,7 @@ impl<'a> Process<'a> {
     fn create_watch_file(
         name: &str,
         id: u64,
+        watch_env: &str,
         watch_file: &mut Option<PathBuf>,
         environment: &mut HashMap<String, String>,
     ) -> io::Result<()> {
@@ -140,10 +139,8 @@ impl<'a> Process<'a> {
             f.write_all(format!("{}-{}", name, id).as_bytes())?;
             f.sync_all()?;
             if let Some(file_path) = path.to_str() {
-                environment.insert(
-                    format!("{}_WATCH_FILE", APP_NAME_UPPER),
-                    file_path.to_owned(),
-                );
+                environment.insert("FIRESTARTER_WATCH_FILE".to_owned(), file_path.to_owned());
+                environment.insert(watch_env.to_owned(), file_path.to_owned());
             }
             *watch_file = path;
         }
@@ -153,7 +150,7 @@ impl<'a> Process<'a> {
     pub fn try_wait(&mut self) -> Option<i32> {
         let &mut Process {
             ref mut child,
-            ref watch_file,
+            ref mut watch_file,
             ..
         } = self;
 
@@ -185,7 +182,7 @@ impl<'a> Process<'a> {
     pub fn wait(&mut self) -> Option<i32> {
         let &mut Process {
             ref mut child,
-            ref watch_file,
+            ref mut watch_file,
             ..
         } = self;
 
@@ -213,9 +210,9 @@ impl<'a> Process<'a> {
         }
     }
 
-    fn remove_watch_file(watch_file: &Option<PathBuf>) {
-        if let Some(ref watch_file) = watch_file {
-            if let Err(e) = fs::remove_file(watch_file) {
+    fn remove_watch_file(watch_file: &mut Option<PathBuf>) {
+        if let Some(watch_file) = watch_file.take().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = fs::remove_file(&watch_file) {
                 warn!("fail remove watch file {:?}. caused by: {}", watch_file, e);
             } else {
                 info!("remove watch file {:?}", watch_file);
@@ -223,16 +220,11 @@ impl<'a> Process<'a> {
         }
     }
 
-    pub fn cleanup(&mut self) {
-        let &mut Process { ref watch_file, .. } = self;
-        Process::remove_watch_file(watch_file);
-    }
-
     pub fn check_live_timeout(&mut self, timeout: u64) -> bool {
         let &mut Process {
             id,
             ref name,
-            ref watch_file,
+            ref mut watch_file,
             ..
         } = self;
         if timeout == 0 || watch_file.is_none() {
@@ -252,7 +244,6 @@ impl<'a> Process<'a> {
     }
 
     pub fn kill(&mut self) -> io::Result<u32> {
-        self.cleanup();
         if let Some(ref mut child) = self.child {
             child.kill()?;
             return Ok(child.id());
@@ -265,154 +256,69 @@ impl<'a> Process<'a> {
     }
 }
 
-pub fn run_upgrader(upgrader: &[String]) -> io::Result<Child> {
-    let self_pid = getpid();
-    let mut process = Command::new(&upgrader[0]);
-    info!("start upgrader {:?}. pid [{}]", &upgrader, self_pid);
-    process.args(&upgrader[1..]);
-    process.stdin(Stdio::null());
-    process.stdout(Stdio::piped());
-    process.stderr(Stdio::piped());
-    let child = match process.spawn() {
-        Ok(mut child) => {
-            child.try_wait()?;
-            info!(
-                "running upgrader process {:?}. pid [{}]",
-                &upgrader,
-                child.id()
-            );
-            child
-        }
-        Err(e) => {
-            error!(
-                "fail spawn upgrader process. caused by: {}. command {:?}",
-                e, &upgrader
-            );
-            return Err(e);
-        }
-    };
-    Ok(child)
+pub struct HelperProcess {
+    child: Child,
+    started: time::Instant,
+    timeout: Option<time::Duration>,
 }
 
-pub fn run_exec_stop(cmd: &[String]) -> io::Result<Child> {
-    let self_pid = getpid();
-    let mut process = Command::new(&cmd[0]);
-    info!("start exec_stop {:?}. pid [{}]", &cmd, self_pid);
-    process.args(&cmd[1..]);
-    process.stdin(Stdio::null());
-    process.stdout(Stdio::piped());
-    process.stderr(Stdio::piped());
-    let child = match process.spawn() {
-        Ok(mut child) => {
-            child.try_wait()?;
-            info!("running exec_stop process {:?}. pid [{}]", &cmd, child.id());
-            child
+impl HelperProcess {
+    pub fn spawn(cmd: &[String], timeout_secs: Option<u64>) -> io::Result<Self> {
+        // Stream helper output directly. Waiting for exit before reading piped
+        // stdout/stderr deadlocks once either pipe fills.
+        let child = Command::new(&cmd[0])
+            .args(&cmd[1..])
+            .stdin(Stdio::null())
+            .spawn()?;
+        info!("running helper {:?}. pid [{}]", cmd, child.id());
+        Ok(Self {
+            child,
+            started: time::Instant::now(),
+            timeout: timeout_secs.map(time::Duration::from_secs),
+        })
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<bool>> {
+        if let Some(status) = self.child.try_wait()? {
+            Ok(Some(status.success()))
+        } else if self
+            .timeout
+            .is_some_and(|limit| self.started.elapsed() >= limit)
+        {
+            self.child.kill()?;
+            self.child.wait()?;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "upgrader timed out",
+            ))
+        } else {
+            Ok(None)
         }
-        Err(e) => {
-            error!(
-                "fail spawn exec_stop process. caused by: {}. command {:?}",
-                e, &cmd
-            );
-            return Err(e);
+    }
+}
+
+impl Drop for HelperProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
         }
-    };
-    Ok(child)
+    }
 }
 
 pub fn process_exited(p: &mut Process) -> bool {
     p.try_wait().is_some()
 }
 
-pub fn process_normally_exited(p: &mut Child) -> io::Result<bool> {
-    let status = p.try_wait()?;
-    match status {
-        Some(status) => {
-            if status.success() {
-                Ok(true)
-            } else {
-                Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "process exit_code is not 0",
-                ))
+// A worker can leave a lifecycle operation through an error after spawning.
+impl Drop for Process<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            if matches!(child.try_wait(), Ok(None)) {
+                let _ = child.kill();
+                let _ = child.wait();
             }
         }
-        _ => Ok(false),
+        Self::remove_watch_file(&mut self.watch_file);
     }
-}
-
-pub fn process_output(p: &mut Child) {
-    let pid = p.id();
-
-    if let Some(ref mut stdout) = p.stdout {
-        let mut buf = String::new();
-        if let Ok(size) = stdout.read_to_string(&mut buf) {
-            if size > 0 {
-                info!("process stdout. pid [{}]\n{}", pid, buf);
-            }
-        }
-    }
-    if let Some(ref mut stderr) = p.stderr {
-        let mut buf = String::new();
-        if let Ok(size) = stderr.read_to_string(&mut buf) {
-            if size > 0 {
-                info!("process stderr. pid [{}]\n {}", pid, buf);
-            }
-        }
-    }
-}
-
-pub fn output_stdout_log(p: &mut Child, writer: &mut dyn io::Write) -> io::Result<()> {
-    let retry = if let Some(ref mut reader) = p.stdout {
-        match copy(reader, writer) {
-            Ok(_size) => {
-                writer.flush()?;
-                false
-            }
-            Err(e) => {
-                if e.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || e.raw_os_error() == Some(libc::EAGAIN)
-                {
-                    writer.flush()?;
-                    true
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    } else {
-        false
-    };
-    if retry {
-        thread::sleep(time::Duration::from_millis(100));
-        output_stdout_log(p, writer)?;
-    }
-    Ok(())
-}
-
-pub fn output_stderr_log(p: &mut Child, writer: &mut dyn io::Write) -> io::Result<()> {
-    let retry = if let Some(ref mut reader) = p.stderr {
-        match copy(reader, writer) {
-            Ok(_size) => {
-                writer.flush()?;
-                false
-            }
-            Err(e) => {
-                if e.raw_os_error() == Some(libc::EWOULDBLOCK)
-                    || e.raw_os_error() == Some(libc::EAGAIN)
-                {
-                    writer.flush()?;
-                    true
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    } else {
-        false
-    };
-    if retry {
-        thread::sleep(time::Duration::from_millis(100));
-        output_stderr_log(p, writer)?;
-    }
-    Ok(())
 }

@@ -1,19 +1,13 @@
 use firestarter::cmdline;
+use std::process::ExitCode;
 
-fn main() {
-    use log::error;
-    use nix::unistd::{getpid, getppid};
-
+fn main() -> ExitCode {
     env_logger::init();
-    let main_pid = getpid();
     match cmdline::execute() {
-        Ok(()) => (),
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            let ppid = getppid();
-            if main_pid == ppid {
-                return;
-            }
-            error!("exit {}", err);
+            eprintln!("firestarter: {:#}", err);
+            ExitCode::FAILURE
         }
     }
 }

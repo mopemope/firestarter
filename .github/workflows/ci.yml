@@ -1,0 +1,44 @@
+name: Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [dev, master]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: ["1.85.0", stable, beta, nightly]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: rustup toolchain install "${{ matrix.rust }}" --profile minimal --component rustfmt
+      - name: Check and test
+        env:
+          RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+        run: scripts/check.sh
+      - name: Exercise daemon lifecycles
+        if: matrix.rust == 'stable'
+        run: scripts/smoke.sh
+      - name: Check direct minimum dependency versions
+        if: matrix.rust == 'nightly'
+        run: |
+          cargo +nightly update -Zdirect-minimal-versions
+          cargo +nightly check --locked --all-targets
+  workflow-lock:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1

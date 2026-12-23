@@ -1,17 +1,20 @@
 use crate::app::{get_app_name, APP_NAME_UPPER};
 use crate::logs::LogFile;
 use crate::signal;
+use anyhow::{Context, Result};
 use log::debug;
-use nom::types::CompleteStr;
-use nom::{
-    alt, delimited, eof, many1, map, named, preceded, tag, take_until, take_while1, terminated, ws,
-    Err,
-};
-use serde_derive::Deserialize;
+use nom::branch::alt;
+use nom::bytes::complete::{tag, take_until, take_while1};
+use nom::character::complete::{char, multispace0, multispace1};
+use nom::combinator::all_consuming;
+use nom::multi::{many1, separated_list1};
+use nom::sequence::{delimited, preceded};
+use nom::{IResult, Parser};
+use serde::Deserialize;
 use std::collections::HashMap;
+use std::env;
 use std::fs::File;
 use std::io::Read;
-use std::{env, io};
 use toml::from_str;
 
 #[derive(Debug, Clone)]
@@ -164,7 +167,7 @@ impl WorkerConfig {
     }
 }
 
-pub fn parse_config(path: &str) -> io::Result<Config> {
+pub fn parse_config(path: &str) -> Result<Config> {
     let mut config_toml = String::new();
     let mut file = File::open(path)?;
     file.read_to_string(&mut config_toml)?;
@@ -180,28 +183,34 @@ pub fn parse_config(path: &str) -> io::Result<Config> {
     };
 
     let mut wrkrs: HashMap<String, WorkerConfig> =
-        from_str(&config_toml).expect("toml parse error");
+        from_str(&config_toml).context("invalid TOML configuration")?;
 
-    for wrk_config in &mut wrkrs.values_mut() {
+    for (name, wrk_config) in &mut wrkrs {
         // validate config
 
-        let cmd = parse_cmd(&wrk_config.exec_start).expect("fail parse exec_start");
+        let cmd = parse_cmd(&wrk_config.exec_start)
+            .with_context(|| format!("[{}] invalid exec_start", name))?;
         wrk_config.exec_start_cmd = cmd;
 
         if let Some(ref cmd) = wrk_config.exec_stop {
-            let cmd = parse_cmd(cmd).expect("fail parse exec_stop");
+            let cmd = parse_cmd(cmd).with_context(|| format!("[{}] invalid exec_stop", name))?;
             wrk_config.exec_stop_cmd = cmd;
         }
 
         if let Some(ref stdout) = wrk_config.stdout_log {
-            let _stdout_log: LogFile = stdout.parse().unwrap();
+            let _stdout_log: LogFile = stdout
+                .parse()
+                .with_context(|| format!("[{}] invalid stdout_log", name))?;
         }
         if let Some(ref stderr) = wrk_config.stderr_log {
-            let _stderr_log: LogFile = stderr.parse().unwrap();
+            let _stderr_log: LogFile = stderr
+                .parse()
+                .with_context(|| format!("[{}] invalid stderr_log", name))?;
         }
 
         if let Some(ref upgrader) = wrk_config.upgrader {
-            let cmd = parse_cmd(upgrader).expect("fail parse upgrader");
+            let cmd =
+                parse_cmd(upgrader).with_context(|| format!("[{}] invalid upgrader", name))?;
             wrk_config.upgrader_cmd = cmd;
             if wrk_config.upgrader_active_sec.is_some() {
                 wrk_config.run_upgrader = RunUpgrader::OnActiveSec;
@@ -262,37 +271,31 @@ impl Token {
     }
 }
 
-named!(bare_token<CompleteStr, TokenPart>,
-       map!(take_while1!(token_char), |s| TokenPart::Bare(String::from(s.as_ref()))));
+fn command_token(input: &str) -> IResult<&str, Token> {
+    let bare = take_while1(token_char).map(|s: &str| TokenPart::Bare(s.to_owned()));
+    let quoted = delimited(char('"'), take_until("\""), char('"'))
+        .map(|s: &str| TokenPart::Bare(s.to_owned()));
+    let placeholder = tag("{}").map(|_| TokenPart::Placeholder);
+    let variable = preceded(char('$'), take_while1(var_char))
+        .map(|s: &str| TokenPart::EnvVariable(s.to_owned()));
+    many1(alt((bare, quoted, placeholder, variable)))
+        .map(Token)
+        .parse(input)
+}
 
-named!(quoted_token<CompleteStr, TokenPart>,
-       map!(delimited!(tag!("\""), take_until!("\""), tag!("\"")),
-            |s| TokenPart::Bare(String::from(s.as_ref()))));
-
-named!(place_holder<CompleteStr, TokenPart>,
-       map!(tag!("{}"), |_| TokenPart::Placeholder));
-
-named!(env_var<CompleteStr, TokenPart>,
-       map!(preceded!(tag!("$"), take_while1!(var_char)),
-            |name| TokenPart::EnvVariable(String::from(name.as_ref()))));
-
-named!(command_token<CompleteStr, Token>,
-       map!(many1!(alt!(bare_token | quoted_token | place_holder | env_var)),
-            Token));
-
-named!(command< CompleteStr, Vec<Token> >,
-       terminated!(ws!(many1!(command_token)), eof!()));
-
-fn parse_cmd(cmd: &str) -> Result<Vec<String>, env::VarError> {
-    let tokens = match command(CompleteStr(cmd)) {
-        Ok((_, result)) => result,
-        Err(Err::Error(e)) | Err(Err::Failure(e)) => panic!("Error {:?}. cmd {}", e, cmd),
-        Err(Err::Incomplete(needed)) => panic!("Needed {:?}. cmd {}", needed, cmd),
-    };
+fn parse_cmd(cmd: &str) -> Result<Vec<String>> {
+    let (_, tokens) = all_consuming(delimited(
+        multispace0,
+        separated_list1(multispace1, command_token),
+        multispace0,
+    ))
+    .parse(cmd)
+    .map_err(|e| anyhow::anyhow!("invalid command syntax: {}", e))?;
     tokens
         .into_iter()
         .map(|token| token.into_string())
         .collect::<Result<Vec<_>, _>>()
+        .context("failed to expand command environment variable")
 }
 
 #[test]
@@ -313,8 +316,6 @@ fn test_parse_cmd() {
 
 #[test]
 fn test_parse_cmd_env() {
-    use env_logger;
-    env_logger::init();
     env::set_var("MY_VAR", "VALUE");
     let tokens = parse_cmd("echo $MY_VAR/dir").unwrap();
     assert_eq!("VALUE/dir", tokens[1]);
@@ -356,4 +357,15 @@ fn test_worker_config_defaults() {
     assert_eq!(signal::Signal::SIGUSR2, w.ack_signal);
     assert_eq!(300, w.upgrader_timeout);
     assert_eq!(0, w.live_check_timeout);
+}
+
+#[test]
+fn test_command_boundaries() {
+    assert_eq!(
+        parse_cmd(r#"  "path with space" "" pre" x"{}  "#).unwrap(),
+        ["path with space", "", "pre x{}"]
+    );
+    for invalid in ["", "  ", "echo a; b", "echo \"open", "echo $", "echo 'x'"] {
+        assert!(parse_cmd(invalid).is_err(), "{:?}", invalid);
+    }
 }

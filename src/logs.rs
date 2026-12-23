@@ -1,16 +1,21 @@
 use anyhow::{Error, Result};
-use chrono::{DateTime, Local, Timelike, Utc};
-use glob::glob;
-use log::{debug, warn};
-use std::ffi::OsStr;
-use std::fs::{remove_file, rename, File, OpenOptions};
+use jiff::{tz::TimeZone, Timestamp};
+use log::debug;
+use std::convert::TryFrom;
+use std::fs::{self, remove_file, rename, File, OpenOptions};
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, SystemTime};
 
-const MIDNIGHT: u64 = 60 * 60 * 24;
+// Keep the historical extra dot for extensionless log names.
+fn backup_path(p: &Path, suffix: impl std::fmt::Display) -> PathBuf {
+    let mut name = p.as_os_str().to_owned();
+    name.push(if p.extension().is_some() { "." } else { ".." });
+    name.push(suffix.to_string());
+    PathBuf::from(name)
+}
 
 pub trait RotatePolicy {
     fn rotate(&mut self, buf: &[u8], p: &Path, file: &File) -> io::Result<bool>;
@@ -44,28 +49,18 @@ impl RotatePolicy for SizeRotatePolicy {
         if !p.exists() {
             return Ok(false);
         }
-        let (parent, name, ext) = get_log_names(p);
-
-        let file_name = if let Some(log_ext) = Path::new(name).extension().and_then(OsStr::to_str) {
-            let mut log_num: u32 = ext.parse().unwrap();
-            log_num += 1;
-            if log_num > max_backup {
-                return Ok(false);
-            }
-            let name = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap();
-            format!("{}.{}.{}", name, log_ext, log_num)
-        } else {
-            let name = Path::new(name).to_str().unwrap();
-            format!("{}.{}.1", name, ext)
-        };
-
-        let pbuf = Path::new(parent).join(file_name);
-        let new_path = pbuf.as_path();
-        if new_path.exists() {
-            self.rotate(buf, new_path, file)?;
+        if max_backup == 0 {
+            file.set_len(0)?;
+            return Ok(false);
         }
-        debug!("rename backup log file. {:?} -> {:?}", p, new_path);
-        rename(p, new_path)?;
+        let mut last = 1;
+        while last < max_backup && backup_path(p, last).try_exists()? {
+            last += 1;
+        }
+        for index in (1..last).rev() {
+            rename(backup_path(p, index), backup_path(p, index + 1))?;
+        }
+        rename(p, backup_path(p, 1))?;
         Ok(true)
     }
 }
@@ -73,15 +68,16 @@ impl RotatePolicy for SizeRotatePolicy {
 struct TimedRotatePolicy {
     rollover_at: SystemTime,
     duration: Duration,
-    format: String,
+    format: &'static str,
+    interval_start: SystemTime,
     max_backup: u32,
     check_time: SystemTime,
     midnight: bool,
-    utc: bool,
+    zone: TimeZone,
 }
 
 impl TimedRotatePolicy {
-    fn new(interval: u32, when: &str, utc: &str, max_backup: u32, log_file: &str) -> Self {
+    fn new(interval: u32, when: &str, utc: &str, max_backup: u32, log_file: &str) -> Result<Self> {
         let utc = utc == "U" || utc == "UTC";
         let (interval_secs, fmt, midnight): (u64, &str, bool) = match when {
             "S" => (1, "%Y%m%d%H%M%S", false),
@@ -89,70 +85,64 @@ impl TimedRotatePolicy {
             "H" => (60 * 60, "%Y%m%d%H", false),
             "D" => (60 * 60 * 24, "%Y%m%d", false),
             "MIDNIGHT" => (60 * 60 * 24, "%Y%m%d", true),
-            _ => panic!("rotate unknown type"),
+            _ => anyhow::bail!("unknown log rotation interval {}", when),
         };
         let duration = if when == "MIDNIGHT" {
             Duration::from_secs(interval_secs)
         } else {
             Duration::from_secs(interval_secs * u64::from(interval))
         };
+        anyhow::ensure!(
+            !duration.is_zero(),
+            "log rotation interval must be positive"
+        );
         let f = Path::new(log_file);
         let now = if f.exists() {
-            let mdata = f.metadata().unwrap();
-            mdata.modified().unwrap()
+            f.metadata()?.modified()?
         } else {
             SystemTime::now()
         };
-        let rollover_at = TimedRotatePolicy::compute_rollover(now, utc, midnight, duration);
+        let zone = if utc {
+            TimeZone::UTC
+        } else {
+            TimeZone::system()
+        };
+        let rollover_at = Self::compute_rollover(now, &zone, midnight, duration)?;
         let check_time = SystemTime::now();
 
-        TimedRotatePolicy {
+        Ok(TimedRotatePolicy {
             rollover_at,
             duration,
-            format: fmt.to_owned(),
+            format: fmt,
+            interval_start: now,
             max_backup,
             check_time,
             midnight,
-            utc,
-        }
+            zone,
+        })
     }
 
     fn compute_rollover(
         now: SystemTime,
-        utc: bool,
+        zone: &TimeZone,
         midnight: bool,
         duration: Duration,
-    ) -> SystemTime {
+    ) -> io::Result<SystemTime> {
         if midnight {
-            let (current_hour, current_minute, current_second) = if utc {
-                let now: DateTime<Utc> = DateTime::from(now);
-                (now.hour(), now.minute(), now.second())
-            } else {
-                let now: DateTime<Local> = DateTime::from(now);
-                (now.hour(), now.minute(), now.second())
-            };
-
-            let delta =
-                MIDNIGHT - u64::from((current_hour * 60 + current_minute) * 60 + current_second);
-            debug!("MIDNIGHT delta {} real duration {:?} ", delta, duration);
-            now + Duration::from_secs(delta)
+            let ts = Timestamp::try_from(now).map_err(io::Error::other)?;
+            let tomorrow = zone
+                .to_datetime(ts)
+                .date()
+                .tomorrow()
+                .map_err(io::Error::other)?;
+            let next = zone
+                .to_timestamp(tomorrow.at(0, 0, 0, 0))
+                .map_err(io::Error::other)?;
+            SystemTime::try_from(next).map_err(io::Error::other)
         } else {
-            now + duration
+            now.checked_add(duration)
+                .ok_or_else(|| io::Error::other("rotation time out of range"))
         }
-    }
-
-    fn get_timed_filename(&mut self, p: &Path) -> PathBuf {
-        let (parent, name, ext) = get_log_names(p);
-        let delta = self.rollover_at - self.duration;
-        let suffix = if self.utc {
-            let t: DateTime<Utc> = DateTime::from(delta);
-            t.format(&self.format)
-        } else {
-            let t: DateTime<Local> = DateTime::from(delta);
-            t.format(&self.format)
-        };
-        let file_name = format!("{}.{}.{}", name, ext, suffix);
-        Path::new(parent).join(file_name)
     }
 
     fn timed_rotate(&mut self, now: SystemTime, p: &Path) -> io::Result<bool> {
@@ -163,43 +153,49 @@ impl TimedRotatePolicy {
         if !p.exists() {
             return Ok(false);
         }
-        let new_path = self.get_timed_filename(p);
-        if new_path.exists() {
-            remove_file(&new_path)?;
-        }
+        let start = Timestamp::try_from(self.interval_start).map_err(io::Error::other)?;
+        let suffix = start
+            .to_zoned_datetime(self.zone.clone())
+            .strftime(self.format)
+            .to_string();
+        let new_path = backup_path(p, &suffix);
         debug!("rename backup log file. {:?} -> {:?}", p, new_path);
         rename(p, &new_path)?;
-        TimedRotatePolicy::remove_old_backup(p, max_backup as usize)?;
-        let mut new_rollover_at =
-            TimedRotatePolicy::compute_rollover(now, self.utc, self.midnight, self.duration);
-        while new_rollover_at <= now {
-            new_rollover_at += self.duration;
-        }
-        self.rollover_at = new_rollover_at;
+        self.interval_start = now;
+        self.rollover_at = Self::compute_rollover(now, &self.zone, self.midnight, self.duration)?;
+        Self::remove_old_backup(p, max_backup as usize, suffix.len())?;
         Ok(true)
     }
 
-    fn remove_old_backup(p: &Path, max_backup: usize) -> io::Result<()> {
-        if let Ok(paths) = glob(&format!("{}.*", p.to_str().unwrap())) {
-            let mut tmp = Vec::new();
-            for entry in paths {
-                match entry {
-                    Ok(path) => {
-                        tmp.push(path);
-                    }
-                    Err(e) => {
-                        warn!("fail get path. caused by: {}", e);
-                    }
+    fn remove_old_backup(p: &Path, max_backup: usize, digits: usize) -> io::Result<()> {
+        let prefix = backup_path(p, "");
+        let prefix = prefix
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| io::Error::other("invalid log filename"))?;
+        let parent = p
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut backups = Vec::new();
+        for entry in fs::read_dir(parent)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if let Some(suffix) = name.to_str().and_then(|s| s.strip_prefix(prefix)) {
+                if suffix.len() == digits
+                    && suffix.bytes().all(|b| b.is_ascii_digit())
+                    && entry.file_type()?.is_file()
+                {
+                    backups.push(entry.path());
                 }
             }
-            let size = tmp.len();
-            if size > max_backup {
-                tmp.sort();
-                for p in tmp.drain(0..size - max_backup) {
-                    remove_file(&p)?;
-                    debug!("remove backup {:?}", &p);
-                }
-            }
+        }
+        backups.sort_unstable();
+        for path in backups
+            .iter()
+            .take(backups.len().saturating_sub(max_backup))
+        {
+            remove_file(path)?;
         }
         Ok(())
     }
@@ -295,52 +291,64 @@ impl FromStr for LogFile {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<LogFile, Error> {
-        let log_cfg: Vec<&str> = s.split(':').collect();
-        let log_type = log_cfg[0];
-        match log_type {
-            "size" => {
-                // size:100000:5:/tmp.log
-                let max_file_size: u64 = log_cfg[1].parse().unwrap();
-                let max_backup: u32 = log_cfg[2].parse().unwrap();
-                let path = log_cfg[3];
-                let policy = SizeRotatePolicy::new(max_file_size, max_backup);
-                let log = LogFile::new(PathBuf::from(path), Box::new(policy));
-                Ok(log)
-            }
-            "time" => {
-                // time:7:D:U:5:/tmp.log
-                let roll_over: u32 = log_cfg[1].parse().unwrap();
-                let when = log_cfg[2];
-                let utc = log_cfg[3];
-                let max_backup: u32 = log_cfg[4].parse().unwrap();
-                let path = log_cfg[5];
-
-                let utc = utc.to_uppercase();
-                let when = when.to_uppercase();
-                let policy = TimedRotatePolicy::new(roll_over, &when, &utc, max_backup, path);
-                let log = LogFile::new(PathBuf::from(path), Box::new(policy));
-                Ok(log)
-            }
-            _ => Err(anyhow::format_err!("unknown log type")),
-        }
+        let (kind, args) = s
+            .split_once(':')
+            .ok_or_else(|| anyhow::anyhow!("invalid log specification"))?;
+        let fields: Vec<_> = args
+            .splitn(if kind == "size" { 3 } else { 5 }, ':')
+            .collect();
+        let (path, policy): (&str, Box<dyn RotatePolicy>) = match (kind, fields.as_slice()) {
+            ("size", [size, backups, path]) => (
+                *path,
+                Box::new(SizeRotatePolicy::new(size.parse()?, backups.parse()?)),
+            ),
+            ("time", [interval, when, utc, backups, path]) => (
+                *path,
+                Box::new(TimedRotatePolicy::new(
+                    interval.parse()?,
+                    &when.to_ascii_uppercase(),
+                    &utc.to_ascii_uppercase(),
+                    backups.parse()?,
+                    path,
+                )?),
+            ),
+            _ => anyhow::bail!("invalid {} log specification", kind),
+        };
+        anyhow::ensure!(
+            Path::new(path).file_name().is_some(),
+            "missing log filename"
+        );
+        Ok(LogFile::new(PathBuf::from(path), policy))
     }
-}
-
-fn get_log_names(p: &Path) -> (&Path, &str, &str) {
-    let log_ext = p.extension().unwrap_or_else(|| OsStr::new(""));
-    let parent = p.parent().unwrap();
-    let name = match p.file_stem() {
-        Some(f) => f,
-        None => p.file_name().unwrap(),
-    };
-    let name = name.to_str().unwrap();
-    let ext = log_ext.to_str().unwrap();
-    (parent, name, ext)
 }
 
 #[test]
 fn test_log_file_from_str() {
     assert!("size:10240:5:/tmp/out.log".parse::<LogFile>().is_ok());
     assert!("time:3:D:U:7:/tmp/out.log".parse::<LogFile>().is_ok());
+    for invalid in [
+        "size:1",
+        "size:x:0:log",
+        "size:1:1:",
+        "time:0:S:U:3:log",
+        "time:1:X:U:3:log",
+    ] {
+        assert!(invalid.parse::<LogFile>().is_err(), "{}", invalid);
+    }
     assert!("rotate:1:/tmp/out.log".parse::<LogFile>().is_err());
+}
+
+#[test]
+fn test_midnight_rollover_crosses_dst() {
+    let zone = TimeZone::get("America/New_York").unwrap();
+    for (start, expected_hours) in [("2024-03-10T05:00:00Z", 23), ("2024-11-03T04:00:00Z", 25)] {
+        let now = SystemTime::try_from(start.parse::<Timestamp>().unwrap()).unwrap();
+        let next =
+            TimedRotatePolicy::compute_rollover(now, &zone, true, Duration::from_secs(86400))
+                .unwrap();
+        assert_eq!(
+            next.duration_since(now).unwrap().as_secs(),
+            expected_hours * 3600
+        );
+    }
 }

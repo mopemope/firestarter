@@ -1,22 +1,35 @@
-use anyhow::{Context, Error, Result};
-use lazy_static::lazy_static;
+use anyhow::{Error, Result};
 use nix::sys::socket;
-use regex::Regex;
 use std::fmt::Display;
+use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::os::unix::io::{AsRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::str::FromStr;
-
-lazy_static! {
-    static ref SPLIT_PREFIX: Regex = Regex::new(r"^([a-zA-Z]+)::(.+)$").unwrap();
-}
 
 #[derive(Debug)]
 pub enum ListenFd {
     TcpListener(SocketAddr),
     UnixListener(PathBuf),
     UdpSocket(SocketAddr),
+}
+
+// Only unlink a pathname still referring to the socket we bound.
+pub struct SocketPath {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+impl Drop for SocketPath {
+    fn drop(&mut self) {
+        if let Ok(m) = fs::symlink_metadata(&self.path) {
+            if (m.dev(), m.ino()) == (self.dev, self.ino) {
+                let _ = fs::remove_file(&self.path);
+            }
+        }
+    }
 }
 
 impl ListenFd {
@@ -77,9 +90,36 @@ impl ListenFd {
         }
     }
 
-    /// Creates a raw fd from the fd spec.
-    pub fn create_raw_fd(&self, backlog: usize) -> Result<RawFd> {
-        create_raw_fd(self, backlog)
+    pub fn bind(&self, backlog: i32) -> Result<(OwnedFd, Option<SocketPath>)> {
+        let (fam, ty) = sock_info(self)?;
+        let sock = socket::socket(fam, ty, socket::SockFlag::empty(), None)?;
+        bind_sock(&sock, self, socket::Backlog::new(backlog)?)?;
+        let path = if let Self::UnixListener(path) = self {
+            let m = fs::symlink_metadata(path)?;
+            Some(SocketPath {
+                path: path.clone(),
+                dev: m.dev(),
+                ino: m.ino(),
+            })
+        } else {
+            None
+        };
+        Ok((sock, path))
+    }
+
+    pub fn bind_control(path: &str) -> Result<(std::os::unix::net::UnixListener, SocketPath)> {
+        let spec: Self = path.parse()?;
+        anyhow::ensure!(
+            matches!(spec, Self::UnixListener(_)),
+            "expected a Unix control socket"
+        );
+        let (fd, path) = spec.bind(1)?;
+        let listener = std::os::unix::net::UnixListener::from(fd);
+        listener.set_nonblocking(true)?;
+        crate::utils::cvt(unsafe {
+            libc::fcntl(listener.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC)
+        })?;
+        Ok((listener, path.unwrap()))
     }
 
     pub fn describe_raw_fd(&self, raw_fd: RawFd) -> Result<String> {
@@ -96,33 +136,16 @@ impl FromStr for ListenFd {
     type Err = Error;
 
     fn from_str(s: &str) -> Result<ListenFd, Error> {
-        let (ty, val) = if let Some(caps) = SPLIT_PREFIX.captures(s) {
-            (
-                Some(caps.get(1).context("failed get capture")?.as_str()),
-                caps.get(2).context("failed get capture")?.as_str(),
-            )
-        } else {
-            (None, s)
-        };
-
-        match ty {
-            Some("tcp") => ListenFd::new_tcp_listener(val),
-            Some("unix") => ListenFd::new_unix_listener(val),
-            Some("udp") => ListenFd::new_udp_socket(val),
-            Some(ty) => Err(anyhow::format_err!("unknown socket type '{}'", ty)),
-            None => ListenFd::new_listener(val),
+        match s.split_once("::").filter(|(ty, val)| {
+            !ty.is_empty() && ty.bytes().all(|b| b.is_ascii_alphabetic()) && !val.is_empty()
+        }) {
+            Some(("tcp", val)) => ListenFd::new_tcp_listener(val),
+            Some(("unix", val)) => ListenFd::new_unix_listener(val),
+            Some(("udp", val)) => ListenFd::new_udp_socket(val),
+            Some((ty, _)) => Err(anyhow::format_err!("unknown socket type '{}'", ty)),
+            None => ListenFd::new_listener(s),
         }
     }
-}
-
-pub fn create_raw_fd(fd: &ListenFd, backlog: usize) -> Result<RawFd> {
-    let (fam, ty) = sock_info(fd)?;
-    let backlog = socket::Backlog::new(backlog as i32)?;
-    let sock = socket::socket(fam, ty, socket::SockFlag::empty(), None)?;
-    // On any error the OwnedFd is dropped, which closes the fd (same cleanup
-    // the old explicit close path did, but leak-free even on early errors).
-    let res = bind_sock(&sock, fd, backlog);
-    res.map(move |_| sock.into_raw_fd())
 }
 
 fn bind_sock(sock: &OwnedFd, fd: &ListenFd, backlog: socket::Backlog) -> Result<()> {
@@ -189,6 +212,13 @@ fn test_listen_fd_from_str() {
         "udp::127.0.0.1:4002".parse::<ListenFd>().unwrap(),
         ListenFd::UdpSocket(_)
     ));
+    assert!(matches!(
+        "[::1]:4000".parse::<ListenFd>().unwrap(),
+        ListenFd::TcpListener(_)
+    ));
+    assert!(
+        matches!("unix::/tmp/a::b".parse::<ListenFd>().unwrap(), ListenFd::UnixListener(p) if p == std::path::Path::new("/tmp/a::b"))
+    );
     assert!("foo".parse::<ListenFd>().is_err());
     assert!("bar::1234".parse::<ListenFd>().is_err());
 }
