@@ -54,9 +54,10 @@ SUBCOMMANDS:
     stop      Stop daemon
 ```
 
-Example
+From the repository root, build the sample worker before starting the daemon.
 
 ```sh
+$ cargo build --manifest-path demo/Cargo.toml
 $ firestarter run --config misc/config.toml
 ```
 
@@ -66,13 +67,13 @@ The configuration file uses toml. An example is below.
 [worker1] # set worker group name.
 
 # set to commands with their arguments that are executed when this worker is started.
-# exec_start = "./demo/target/debug/demo"
-exec_start = "/usr/bin/emacs --fg-daemon"
+exec_start = "./demo/target/debug/demo"
+# exec_start = "/usr/bin/emacs --fg-daemon"
 
 # set to commands to execute to stop the service started via exec_start.
 # if you do not set it, sigterm will be sent to the exec_start process.
-# note that upgrade ack does not use this command.
-exec_stop = "/usr/bin/emacsclient --eval (kill-emacs)"
+# Timer and manual upgrades use ack_signal instead of exec_stop.
+# exec_stop = "/usr/bin/emacsclient --eval (kill-emacs)"
 
 # set the number of startup processes.
 numprocesses = 1
@@ -94,14 +95,14 @@ start_immediate = true
 
 # set shared socket addresses.
 # it also support unix domain socket. (e.g.: /tmp/foo.sock)
-socket_address = ["127.0.0.1:4000", "127.0.0.1:4001"]
+socket_address = ["127.0.0.1:4000"]
 
 # set processes environment.
 environments=["TEST_A=XXXX", "TEST_B=YYYY"]
 
 # set upgrade ack type. this is similar to einhorn 's ACKs. timer is default.
 # timer: it will terminate the old process after a certain time (sec).
-# manual: send ack manually. For details, refer to einhorn's manual ack document
+# manual: each replacement must send worker:ack to the monitor socket, as the demo does.
 # none: no ack. simple stop and start
 ack = "manual"
 
@@ -134,7 +135,7 @@ ack = "manual"
 # exmple
 # stdout_log = "size:10240:5:/tmp/web1_out.log"
 # it rolls over in 3 days and keeps 5 backups.
-# stdout_log = "time:3:D:U:7:/tmp/web1_out.log"
+# stdout_log = "time:3:D:U:5:/tmp/web1_out.log"
 
 # set stderr to file.
 # it is the same as stdout.
@@ -177,6 +178,11 @@ send ctrl command [status] to [worker1] worker
 processes [24170]
 time 00:00:06
 ```
+
+During a timer upgrade, the monitor drains worker logs while waiting for the new processes.
+If a replacement exits during that interval, an old worker stays in service.
+For active groups, `restart` and upgrades with `ack = "none"` also terminate workers still exiting after `dec` or a previous `stop`.
+After `stop`, run `start` first. Both `restart` and `upgrade` skip inactive groups.
 
 For details, please refer to the help `firestarter ctrl -h`.
 

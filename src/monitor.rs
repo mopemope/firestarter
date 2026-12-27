@@ -15,9 +15,9 @@ use mio::{Events, Interest, Poll, Token};
 use nix::sys::signal;
 use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
 use nix::unistd::{close, fork, getpid, ForkResult, Pid};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::convert::TryFrom;
-use std::io::{copy, ErrorKind, Write};
+use std::io::{copy, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixListener;
 use std::process::exit;
@@ -319,6 +319,7 @@ pub struct Monitor {
     poll: Poll,
     token_count: usize,
     io_events: HashMap<Token, IOEvent>,
+    pending_logs: HashSet<Token>,
     fd_events: HashMap<Token, FdEvent>,
     ctrl_sock: UnixListener,
     giveup: u64,
@@ -334,6 +335,7 @@ impl Monitor {
             poll,
             token_count: 0,
             io_events: HashMap::new(),
+            pending_logs: HashSet::new(),
             fd_events: HashMap::new(),
             ctrl_sock: listener,
             giveup,
@@ -540,7 +542,7 @@ impl Monitor {
                 "wait client connection [{}]. pid [{}]",
                 worker.name, self.pid
             );
-            self.poll_events(&mut events, time::Duration::from_secs(1))?;
+            self.poll_events(worker, &mut events, time::Duration::from_secs(1), true)?;
             for event in &events {
                 let token = event.token();
                 if let Some(fd) = self.get_listen_event(token)? {
@@ -558,29 +560,60 @@ impl Monitor {
         Ok(())
     }
 
-    fn process_log_event(&mut self, worker: &mut Worker, token: Token) -> Result<bool> {
-        let Some(event) = self.io_events.get_mut(&token) else {
-            return Ok(false);
-        };
-        let writer = match event.kind {
-            OutputKind::StdOut => &mut worker.stdout_log,
-            OutputKind::StdErr => &mut worker.stderr_log,
-        };
-        let writer = writer.as_mut().context("missing worker log")?;
-        let eof = match copy(&mut event.reader, writer) {
-            Ok(_) => true,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => false,
-            Err(e) => return Err(e.into()),
-        };
-        writer.flush()?;
-        Ok(eof)
+    pub(crate) fn is_terminating(&self) -> bool {
+        MONITOR_SIGNAL.load(Ordering::Relaxed) != 0
     }
 
-    fn poll_events(&mut self, events: &mut Events, timeout: time::Duration) -> Result<()> {
-        if MONITOR_SIGNAL.load(Ordering::Relaxed) != 0 {
-            anyhow::bail!("monitor received termination signal");
+    fn poll_events(
+        &mut self,
+        worker: &mut Worker,
+        events: &mut Events,
+        timeout: time::Duration,
+        interruptible: bool,
+    ) -> Result<()> {
+        let start = time::Instant::now();
+        loop {
+            if interruptible && self.is_terminating() {
+                anyhow::bail!("monitor received termination signal");
+            }
+            let remaining = if self.pending_logs.is_empty() {
+                timeout.saturating_sub(start.elapsed())
+            } else {
+                time::Duration::ZERO
+            };
+            match self.poll.poll(events, Some(remaining)) {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
         }
-        self.poll.poll(events, Some(timeout))?;
+
+        for event in events.iter() {
+            if self.io_events.contains_key(&event.token()) {
+                self.pending_logs.insert(event.token());
+            }
+        }
+        // Edge-triggered readiness need not recur until WouldBlock. Keep
+        // unfinished streams ready across polls, including nested ACK waits.
+        for token in self.pending_logs.iter().copied().collect::<Vec<_>>() {
+            let event = self
+                .io_events
+                .get_mut(&token)
+                .context("missing log stream")?;
+            let writer = match event.kind {
+                OutputKind::StdOut => &mut worker.stdout_log,
+                OutputKind::StdErr => &mut worker.stderr_log,
+            };
+            let writer = writer.as_mut().context("missing worker log")?;
+            match copy_log_chunk(&mut event.reader, writer)? {
+                LogRead::Pending => continue,
+                LogRead::Eof => {
+                    self.io_events.remove(&token);
+                }
+                LogRead::WouldBlock => {}
+            }
+            self.pending_logs.remove(&token);
+        }
         Ok(())
     }
 
@@ -673,13 +706,9 @@ impl Monitor {
         let mut now = time::SystemTime::now();
 
         while self.active {
-            self.poll_events(&mut events, timeout)?;
+            self.poll_events(worker, &mut events, timeout, true)?;
             for event in &events {
                 let token = event.token();
-                // catch err ?
-                if self.process_log_event(worker, token)? {
-                    self.io_events.remove(&token);
-                }
                 if let Err(e) = self.process_ctrl_event(worker, token) {
                     warn!(
                         "fail process ctrl event. caused by: {} pid [{}]",
@@ -736,12 +765,9 @@ impl Monitor {
         // Commands and logs may have become ready in another nested poll.
         self.read_acks(ack_signal, &mut ack)?;
         if ack.is_empty() {
-            self.poll_events(&mut events, timeout)?;
+            self.poll_events(worker, &mut events, timeout, true)?;
             for event in &events {
                 let token = event.token();
-                if self.process_log_event(worker, token)? {
-                    self.io_events.remove(&token);
-                }
                 if self.is_ctrl_event(token) {
                     self.read_acks(ack_signal, &mut ack)?;
                 }
@@ -761,36 +787,72 @@ impl Monitor {
             if let Some(success) = helper.try_wait()? {
                 return Ok(success);
             }
-            self.poll_events(&mut events, time::Duration::from_secs(1))?;
-            for event in &events {
-                let token = event.token();
-                if self.process_log_event(worker, token)? {
-                    self.io_events.remove(&token);
-                }
-            }
+            self.poll_events(worker, &mut events, time::Duration::from_secs(1), true)?;
             worker.check_live_processes();
         }
     }
 
-    pub fn wait_process_io(&mut self, worker: &mut Worker, secs: u64) -> Result<()> {
-        let mut events = Events::with_capacity(1024);
-        let grace = time::Duration::from_secs(secs);
-        let start = time::Instant::now();
-        // This grace period also runs *after* the termination flag is raised.
-        while let Some(remaining) = grace.checked_sub(start.elapsed()) {
-            match self.poll.poll(&mut events, Some(remaining)) {
-                Ok(()) => {
-                    for event in &events {
-                        let token = event.token();
-                        if self.process_log_event(worker, token)? {
-                            self.io_events.remove(&token);
-                        }
-                    }
-                }
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
+    pub(crate) fn wait_timer_ack(&mut self, worker: &mut Worker, secs: u64) -> Result<()> {
+        self.drain_logs(worker, secs, true)
     }
+
+    pub fn wait_process_io(&mut self, worker: &mut Worker, secs: u64) -> Result<()> {
+        // Shutdown must still drain final output after the termination flag is raised.
+        self.drain_logs(worker, secs, false)
+    }
+
+    fn drain_logs(&mut self, worker: &mut Worker, secs: u64, interruptible: bool) -> Result<()> {
+        let mut events = Events::with_capacity(1024);
+        let duration = time::Duration::from_secs(secs);
+        let start = time::Instant::now();
+        loop {
+            if interruptible && self.is_terminating() {
+                anyhow::bail!("monitor received termination signal");
+            }
+            let remaining = duration.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            // Bound the delay if a signal arrives just before poll.
+            let timeout = remaining.min(time::Duration::from_millis(100));
+            self.poll_events(worker, &mut events, timeout, interruptible)?;
+        }
+    }
+}
+
+const LOG_CHUNK: u64 = 64 * 1024;
+
+#[derive(Debug, PartialEq)]
+enum LogRead {
+    Pending,
+    WouldBlock,
+    Eof,
+}
+
+fn copy_log_chunk(reader: &mut impl Read, writer: &mut impl Write) -> std::io::Result<LogRead> {
+    let result = match copy(&mut reader.take(LOG_CHUNK), writer) {
+        Ok(LOG_CHUNK) => LogRead::Pending,
+        Ok(_) => LogRead::Eof,
+        Err(e) if e.kind() == ErrorKind::WouldBlock => LogRead::WouldBlock,
+        Err(e) => return Err(e),
+    };
+    writer.flush()?;
+    Ok(result)
+}
+
+#[test]
+fn test_log_chunk_yields_and_resumes() {
+    let input = vec![42; LOG_CHUNK as usize + 1];
+    let mut reader = input.as_slice();
+    let mut output = Vec::new();
+    assert_eq!(
+        copy_log_chunk(&mut reader, &mut output).unwrap(),
+        LogRead::Pending
+    );
+    assert_eq!(output.len(), LOG_CHUNK as usize);
+    assert_eq!(
+        copy_log_chunk(&mut reader, &mut output).unwrap(),
+        LogRead::Eof
+    );
+    assert_eq!(output, input);
 }

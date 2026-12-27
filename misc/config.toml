@@ -6,7 +6,7 @@ exec_start = "./demo/target/debug/demo"
 
 # set to commands to execute to stop the service started via exec_start.
 # if you do not set it, sigterm will be sent to the exec_start process.
-# note that upgrade ack does not use this command.
+# Timer and manual upgrades use ack_signal instead of exec_stop.
 # exec_stop = "/usr/bin/emacsclient --eval (kill-emacs)"
 
 # set the number of startup processes.
@@ -36,7 +36,7 @@ environments=["TEST_A=XXXX", "TEST_B=YYYY"]
 
 # set upgrade ack type. this is similar to einhorn 's ACKs. timer is default.
 # timer: it will terminate the old process after a certain time (sec).
-# manual: send ack manually. For details, refer to einhorn's manual ack document
+# manual: each replacement must send worker:ack to the monitor socket, as the demo does.
 # none: no ack. simple stop and start
 ack = "manual"
 
@@ -69,7 +69,7 @@ ack = "manual"
 # exmple
 # stdout_log = "size:10240:5:/tmp/web1_out.log"
 # it rolls over in 3 days and keeps 5 backups.
-# stdout_log = "time:3:D:U:7:/tmp/web1_out.log"
+# stdout_log = "time:3:D:U:5:/tmp/web1_out.log"
 
 # set stderr to file.
 # it is the same as stdout.
@@ -90,7 +90,7 @@ ack = "manual"
 # set upgrader program.
 # set to the upgrader command.
 # run upgrade only when the upgrader command terminates normally.
-upgrader = "/a/b/upgrader --config abc"
+# upgrader = "/a/b/upgrader --config abc"
 
 # set upgrade timing.
 # execute the upgrader command for each specified seconds.

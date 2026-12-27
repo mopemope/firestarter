@@ -194,6 +194,81 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(len(self.status("w")[1]), 2)
         self.stop()
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "uses /proc to synchronize signals")
+    def test_manual_ack_cannot_retire_the_last_worker_after_replacement_exit(self):
+        log = self.root / "started"
+        self.start(f'[w]\nexec_start = """/bin/sh -c "echo $$; exec {SLEEP}" """\n'
+                   f'ack = "manual"\nstdout_log = "size:4096:1:{log}"')
+        monitor, old = self.status("w")
+        eventually(lambda: log.exists() and log.read_text().splitlines() == [str(old[0])])
+
+        def state(pid):
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+
+        with subprocess.Popen([BIN, "ctrl", "w", "upgrade"], env=self.env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as upgrade:
+            try:
+                eventually(lambda: len(log.read_text().splitlines()) == 2)
+                replacement = int(log.read_text().splitlines()[1])
+                # Make the exit and ACK visible to the monitor in the same cycle.
+                os.kill(monitor, signal.SIGSTOP)
+                try:
+                    eventually(lambda: state(monitor) == "T")
+                    os.kill(replacement, signal.SIGKILL)
+                    eventually(lambda: state(replacement) == "Z")
+                    request(self.root / f"{self.app}-w.socket",
+                            {"command": "worker:ack", "pid": replacement}, False)
+                finally:
+                    os.kill(monitor, signal.SIGCONT)
+                stdout, stderr = upgrade.communicate(timeout=8)
+                self.assertEqual(upgrade.returncode, 0, (stdout, stderr))
+            finally:
+                if upgrade.poll() is None:
+                    upgrade.kill()
+        self.assertEqual(self.status("w")[1], old)
+        self.assertTrue(exists(old[0]))
+        self.stop()
+
+    def test_timer_upgrade_drains_startup_logs_before_retiring_old_worker(self):
+        script = self.root / "startup.py"
+        ready = self.root / "started"
+        log = self.root / "startup.log"
+        script.write_text(
+            "from pathlib import Path\nimport sys, time\n"
+            f"marker = Path({str(ready)!r})\n"
+            "if marker.exists():\n"
+            "    sys.stdout.buffer.write(b'x' * 2097152)\n"
+            "    sys.stdout.flush()\n"
+            "    sys.exit(1)\n"
+            "marker.touch()\ntime.sleep(120)\n"
+        )
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nack_timeout = 2\n'
+                   f'stdout_log = "size:4194304:1:{log}"')
+        eventually(ready.exists)
+        _, old = self.status("w")
+        self.cli("ctrl", "w", "upgrade")
+        self.assertEqual(log.stat().st_size, 2097152)
+        self.assertEqual(self.status("w")[1], old)
+        self.assertTrue(all(map(exists, old)))
+        self.stop()
+
+    def test_restart_and_no_ack_upgrade_reap_retiring_workers(self):
+        script = self.root / "ignore.py"
+        log = self.root / "ready.log"
+        script.write_text("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                          "print('ready', flush=True)\nsignal.pause()\n")
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nack = "none"\n'
+                   f'ack_signal = "SIGTERM"\nstdout_log = "size:4096:1:{log}"')
+        for count, command in enumerate(("restart", "upgrade"), start=1):
+            self.cli("ctrl", "w", "inc")
+            eventually(lambda: log.exists() and log.read_text().count("ready") == 2 * count)
+            old = self.status("w")[1]
+            self.cli("ctrl", "w", "dec")
+            self.cli("ctrl", "w", command)
+            self.assertFalse(any(map(exists, old)), command)
+            self.assertEqual(len(self.status("w")[1]), 1)
+        self.stop()
+
     def test_failed_replacement_keeps_serving_old_worker(self):
         executable = self.root / "local-sleep"
         install_sleep_worker(executable)
@@ -278,6 +353,12 @@ class DaemonTest(unittest.TestCase):
         self.stop()
 
     def test_signal_shutdown_during_manual_ack_drains_final_output(self):
+        self.check_shutdown_during_ack("manual")
+
+    def test_signal_shutdown_during_timer_ack_drains_final_output(self):
+        self.check_shutdown_during_ack("timer")
+
+    def check_shutdown_during_ack(self, ack):
         script = self.root / "worker.py"
         script.write_text(
             "import os, signal, sys, time\n"
@@ -285,7 +366,7 @@ class DaemonTest(unittest.TestCase):
             "signal.signal(signal.SIGTERM, stop)\nprint('started', os.getpid(), flush=True)\nsignal.pause()\n"
         )
         log = self.root / "worker.log"
-        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nack = "manual"\n'
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nack = "{ack}"\nack_timeout = 60\n'
                    f'stdout_log = "size:4096:1:{log}"')
         with subprocess.Popen([BIN, "ctrl", "w", "upgrade"], env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as upgrade:
