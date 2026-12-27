@@ -58,7 +58,7 @@ pub enum ExitStatus {
 pub struct MonitorProcess {
     pub name: String,
     pub pid: Option<Pid>,
-    sock_path: String,
+    pub(crate) sock_path: String,
     control_path: Option<SocketPath>,
     pub executable: (path::PathBuf, time::SystemTime),
     pub upgrade_process: Option<HelperProcess>,
@@ -88,7 +88,7 @@ impl Drop for MonitorProcess {
 
 impl MonitorProcess {
     pub fn launch(name: &str, config: &WorkerConfig) -> Result<Self> {
-        let sock_path = config.control_sock(&name);
+        let sock_path = config.control_sock(name)?;
         let executable = reloader::executable(config)
             .with_context(|| format!("[{}] invalid exec_start", name))?;
         let mut monitor = MonitorProcess {
@@ -271,11 +271,11 @@ impl MonitorProcess {
             worker.add_extra_env(&format!("{}_FD_{}", key, i), &fd.as_raw_fd().to_string());
             sockets.push((fd, path));
         }
-        if !sockets.is_empty() {
-            let count = sockets.len().to_string();
-            worker.add_extra_env("LISTEN_FDS", &count);
-            worker.add_extra_env(&format!("{}_FD_COUNT", key), &count);
-        }
+        // With no shared sockets fd 3 is the monitor control socket.
+        // Never let inherited counts advertise it as a worker listener.
+        let count = sockets.len().to_string();
+        worker.add_extra_env("LISTEN_FDS", &count);
+        worker.add_extra_env(&format!("{}_FD_COUNT", key), &count);
         worker.add_extra_env(&format!("{}_SOCK_FD", key), &ctrl_fd.to_string());
         worker.add_extra_env(&format!("{}_SOCK_PATH", key), &self.sock_path);
         worker.add_extra_env(&format!("{}_MASTER_PID", key), &pid.to_string());

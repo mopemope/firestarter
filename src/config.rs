@@ -155,15 +155,20 @@ impl RestartStrategy {
 impl Config {}
 
 impl WorkerConfig {
-    pub fn control_sock(&self, name: &str) -> String {
-        if self.control_socket.is_some() {
-            self.control_socket.clone().unwrap()
-        } else {
-            let mut dir = env::temp_dir();
-            dir.push(format!("{}-{}.socket", get_app_name(), name));
-            let path = dir.to_str().unwrap();
-            String::from(path)
-        }
+    pub fn control_sock(&self, name: &str) -> Result<String> {
+        let path = match &self.control_socket {
+            Some(path) => std::path::PathBuf::from(path),
+            None => env::temp_dir().join(format!("{}-{}.socket", get_app_name(), name)),
+        };
+        // Bind, forward and export exactly the same name, even if workers chdir.
+        let path = std::path::absolute(path)?;
+        std::os::unix::net::SocketAddr::from_pathname(&path).with_context(|| {
+            format!("[{}] invalid monitor socket path {}", name, path.display())
+        })?;
+        Ok(path
+            .to_str()
+            .context("invalid monitor socket path")?
+            .to_owned())
     }
 }
 
@@ -177,7 +182,7 @@ pub fn parse_config(path: &str) -> Result<Config> {
 fn parse_config_toml(config_toml: &str) -> Result<Config> {
     let mut dir = env::temp_dir();
     dir.push(format!("{}-control.socket", get_app_name()));
-    let path = dir.to_str().unwrap();
+    let path = dir.to_str().context("invalid daemon socket path")?;
     let sock = String::from(path);
 
     let mut config = Config {
@@ -189,7 +194,12 @@ fn parse_config_toml(config_toml: &str) -> Result<Config> {
         from_str(config_toml).context("invalid TOML configuration")?;
 
     for (name, wrk_config) in &mut wrkrs {
-        // validate config
+        if let Some(spec) = &wrk_config.control_socket {
+            wrk_config.control_socket = Some(
+                crate::sock::control_path(spec)
+                    .with_context(|| format!("[{}] invalid control_socket", name))?,
+            );
+        }
 
         let cmd = parse_cmd(&wrk_config.exec_start)
             .with_context(|| format!("[{}] invalid exec_start", name))?;
@@ -347,6 +357,7 @@ fn test_parse_sample_config() {
     assert!(matches!(w.ack, AckKind::Manual));
     assert_eq!(RunUpgrader::None, w.run_upgrader);
     assert!(w.upgrader_cmd.is_empty());
+    assert!(w.control_socket.is_none());
 }
 
 #[test]
@@ -363,9 +374,20 @@ upgrader = "/a/b/upgrader --config abc""#,
 }
 
 #[test]
+fn test_monitor_control_path_is_validated_after_resolution() {
+    let mut w: WorkerConfig = from_str(r#"exec_start = "/bin/true""#).unwrap();
+    // Keep the valid case independent of the checkout directory length.
+    w.control_socket = Some("/worker.sock".into());
+    assert_eq!(w.control_sock("w").unwrap(), "/worker.sock");
+    w.control_socket = Some("x".repeat(107));
+    assert!(w.control_sock("w").is_err());
+}
+
+#[test]
 fn test_worker_config_defaults() {
     let w: WorkerConfig = from_str(r#"exec_start = "/bin/true""#).unwrap();
     assert_eq!(1, w.numprocesses);
+    assert!(w.control_socket.is_none());
     assert!(!w.start_immediate);
     assert!(matches!(w.restart, RestartStrategy::None));
     assert!(matches!(w.ack, AckKind::Timer));

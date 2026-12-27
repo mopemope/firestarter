@@ -97,6 +97,9 @@ start_immediate = true
 # it also support unix domain socket. (e.g.: /tmp/foo.sock)
 socket_address = ["127.0.0.1:4000"]
 
+# Optional monitor control socket. Relative paths use the daemon's launch directory.
+# control_socket = "unix::./worker1.socket"
+
 # set processes environment.
 environments=["TEST_A=XXXX", "TEST_B=YYYY"]
 
@@ -167,7 +170,11 @@ ack = "manual"
 
 ## Control command
 
-Firestarter also provides a client that controls the running daemon.
+Use `-d PATH` on both `run` and the client commands to select a custom daemon socket.
+Both `-d` and the per-worker `control_socket` accept Unix paths with an optional `unix::` prefix.
+Use `./name` or `unix::name` for a local filename. The absolute monitor path must fit the OS socket path limit.
+Workers receive an absolute monitor path in `<BASE>_SOCK_PATH` for manual ACKs.
+The monitor sets `LISTEN_FDS` and `<BASE>_FD_COUNT` to zero when there are no shared sockets.
 
 For example, you can check the status with the following command.
 

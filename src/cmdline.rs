@@ -16,6 +16,7 @@ fn socket_arg(sock_path: &'static str) -> Arg {
         .short('d')
         .long("socket-path")
         .default_value(sock_path)
+        .value_parser(|s: &str| crate::sock::control_path(s).map_err(|e| e.to_string()))
         .help("set ctrl socket path.")
 }
 
