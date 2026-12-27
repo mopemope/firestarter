@@ -328,8 +328,13 @@ impl<'a> Worker<'a> {
             "upgrading. wait ack [{:?}] [{}] worker. pid [{}]",
             self.config.ack, self.name, self_pid
         );
-        if let Err(e) = crate::monitor::wait_delay(self.config.ack_timeout) {
-            self.retiring.append(&mut old_processes);
+        if let Err(e) = monitor.wait_timer_ack(self, self.config.ack_timeout) {
+            // Restore the serving set on log errors. During shutdown both
+            // generations need the normal signal and output-drain sequence.
+            std::mem::swap(&mut self.processes, &mut old_processes);
+            if monitor.is_terminating() {
+                self.retiring.append(&mut old_processes);
+            }
             return Err(e);
         }
         // check new process ACK'd
@@ -392,20 +397,22 @@ impl<'a> Worker<'a> {
                 }
             };
             debug!("receive ack. custom signals {:?}", signals);
+            // wait_ack has already reaped failed replacements. Reserve their
+            // old workers before applying ACKs from the same poll cycle.
+            let failed = (self.num_processes as usize).saturating_sub(self.processes.len());
+            let keep = failed.min(old_processes.len());
+            self.processes
+                .extend(old_processes.drain(old_processes.len() - keep..));
             for ack_sig in signals {
                 if let Some(mut p) = old_processes.pop() {
                     if let Some(pid) = p.pid() {
-                        info!("send ack signal {:?} {}", signal, p.process_name());
+                        info!("send ack signal {:?} {}", ack_sig, p.process_name());
                         pid.signal(ack_sig)?;
                         old.push(pid);
                         tmp.push(p);
                     }
                 }
             }
-            let failed = (self.num_processes as usize).saturating_sub(self.processes.len());
-            let keep = failed.min(old_processes.len());
-            self.processes
-                .extend(old_processes.drain(old_processes.len() - keep..));
         }
 
         monitor.wait_process_io(self, 1)?;
@@ -434,15 +441,7 @@ impl<'a> Worker<'a> {
         );
 
         let old_pid = self.stop_processes(monitor, signal)?;
-        while let Some(ref mut p) = self.processes.pop() {
-            if p.try_wait().is_none() {
-                if let Err(e) = p.kill() {
-                    warn!("fail old kill process. caused by: {}", e);
-                }
-                warn!("no reaction. killed old process {}", p.process_name(),);
-            }
-            info!("exited old process {}", p.process_name());
-        }
+        self.kill()?;
         self.spawn_upgrade_processes(monitor)?;
         Ok((self.process_pid(), old_pid))
     }
@@ -557,15 +556,7 @@ impl<'a> Worker<'a> {
         }
 
         let old_pid = self.stop_processes(monitor, signal)?;
-        while let Some(ref mut p) = self.processes.pop() {
-            if p.try_wait().is_none() {
-                if let Err(e) = p.kill() {
-                    warn!("fail old kill process. caused by: {}", e);
-                }
-                warn!("no reaction. killed old process {}", p.process_name(),);
-            }
-            info!("exited old process {}", p.process_name());
-        }
+        self.kill()?;
         self.spawn_upgrade_processes(monitor)?;
         let new_pid = self.process_pid();
         info!(

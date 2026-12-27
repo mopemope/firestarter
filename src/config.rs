@@ -171,7 +171,10 @@ pub fn parse_config(path: &str) -> Result<Config> {
     let mut config_toml = String::new();
     let mut file = File::open(path)?;
     file.read_to_string(&mut config_toml)?;
+    parse_config_toml(&config_toml)
+}
 
+fn parse_config_toml(config_toml: &str) -> Result<Config> {
     let mut dir = env::temp_dir();
     dir.push(format!("{}-control.socket", get_app_name()));
     let path = dir.to_str().unwrap();
@@ -183,7 +186,7 @@ pub fn parse_config(path: &str) -> Result<Config> {
     };
 
     let mut wrkrs: HashMap<String, WorkerConfig> =
-        from_str(&config_toml).context("invalid TOML configuration")?;
+        from_str(config_toml).context("invalid TOML configuration")?;
 
     for (name, wrk_config) in &mut wrkrs {
         // validate config
@@ -342,7 +345,19 @@ fn test_parse_sample_config() {
     assert_eq!(vec!["127.0.0.1:4000"], w.socket_address);
     assert!(matches!(w.restart, RestartStrategy::OnFailure));
     assert!(matches!(w.ack, AckKind::Manual));
-    // upgrader without upgrader_active_sec runs on the upgrade command.
+    assert_eq!(RunUpgrader::None, w.run_upgrader);
+    assert!(w.upgrader_cmd.is_empty());
+}
+
+#[test]
+fn test_on_upgrade_command() {
+    let config = parse_config_toml(
+        r#"[worker1]
+exec_start = "/bin/true"
+upgrader = "/a/b/upgrader --config abc""#,
+    )
+    .unwrap();
+    let w = &config.workers["worker1"];
     assert_eq!(RunUpgrader::OnUpgrade, w.run_upgrader);
     assert_eq!(vec!["/a/b/upgrader", "--config", "abc"], w.upgrader_cmd);
 }

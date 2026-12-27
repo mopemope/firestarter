@@ -19,7 +19,7 @@ firestarter run            (daemon; src/daemon.rs)
   remain, after a `stop` command, or on SIGTERM/SIGINT/SIGQUIT.
 - **Monitor** (`MonitorProcess::spawn` -> `start_monitoring`, runs in the forked child): closes fds 3..127,
   binds the shared sockets, uses the inherited per-group control socket, spawns the worker processes, then runs `Monitor::start`
-  (mio poll, 1 s timeout) which pumps stdout/stderr into log files, serves control commands, and respawns dead
+  (mio poll, 1 s timeout) which pumps stdout/stderr into log files (up to 64 KiB per ready stream per poll, immediately polling again for unfinished reads), serves control commands, and respawns dead
   workers according to `restart` / `giveup`.
 - **Worker processes**: plain children of the monitor. They inherit the shared socket fds and find them via env.
 - The code is single-threaded on purpose (`fork` safety). `thread::sleep` is used only for delays. Do not
@@ -78,15 +78,15 @@ client ◀────response───── daemon ◀──CommandResponse─
   respawn *spawn errors* (e.g. exec fails; a worker that starts then dies does not count); 0 = never give up.
 - `inc` / `dec`: change `numprocesses` by one. `dec` is a no-op at 1.
 - `stop`: runs `exec_stop` if configured, otherwise sends the signal (default SIGTERM) to every worker; then
-  drains IO for up to 1 s. An explicit stop suspends automatic respawn and tracks the old workers separately until they exit. `restart` = stop, kill stragglers, spawn `numprocesses` new ones.
+  drains IO for up to 1 s. An explicit stop suspends automatic respawn and tracks the old workers separately until they exit. `restart` = stop, kill and reap stragglers (including workers previously retired by `dec` or `stop`), spawn `numprocesses` new ones.
 - `upgrade` (zero-downtime swap) — first runs `upgrader` if `run_upgrader == OnUpgrade` (abort on non-zero
   exit or after `upgrader_timeout`), then by `ack`:
-  - `timer`: spawn new workers, sleep `ack_timeout`; new workers that already died are "failed" and keep one old
+  - `timer`: spawn new workers, drain worker logs for `ack_timeout` seconds; new workers that already died are "failed" and keep one old
     worker alive each; signal the other old workers with `ack_signal` (default SIGUSR2); kill any that do not exit.
   - `manual`: spawn new workers, then wait for `worker:ack` messages on the monitor control socket (each ack may carry
-    a `signal` overriding `ack_signal`); every ack signals one old worker.
-  - `none`: stop old workers (as in `stop`), then spawn new ones (brief downtime).
-- Upgrade is skipped (returns empty pid lists) when the worker group is not active.
+    a `signal` overriding `ack_signal`); reserve one available old worker per detected replacement failure before applying pending ACKs. Each ACK signals at most one remaining old worker.
+  - `none`: stop and reap old workers (including retiring workers, as in `restart`), then spawn new ones (brief downtime).
+- Both restart and upgrade return empty PID lists for inactive groups. Use `start` to resume after `stop`.
 - `auto_upgrade`: daemon checks every second whether the `exec_start` binary's path/mtime changed and, if so,
   sends `worker:upgrade`. `upgrader_active_sec`: daemon runs the upgrader every N seconds after the preceding attempt completes and upgrades on success. Upgrader and exec_stop output stream to the invoking daemon’s stdout/stderr.
 - `live_check_timeout`: monitor kills workers whose watch file mtime is older than the timeout (checked ~every 1 s).
