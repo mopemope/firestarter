@@ -31,6 +31,9 @@ start_immediate = true
 # it also support unix domain socket. (e.g.: /tmp/foo.sock)
 socket_address = ["127.0.0.1:4000"]
 
+# Optional monitor control socket. Relative paths use the daemon's launch directory.
+# control_socket = "unix::./worker1.socket"
+
 # set processes environment.
 environments=["TEST_A=XXXX", "TEST_B=YYYY"]
 

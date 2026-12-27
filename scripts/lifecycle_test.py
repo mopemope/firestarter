@@ -59,13 +59,13 @@ class DaemonTest(unittest.TestCase):
         self.env = dict(os.environ, TMPDIR=temp.name, FIRESTARTER_APP_NAME=self.app)
         self.control = self.root / f"{self.app}-control.socket"
 
-    def start(self, config):
+    def start(self, config, *args):
         self.config = self.root / "config.toml"
         self.config.write_text(config)
         log = (self.root / "daemon.log").open("wb")
         self.addCleanup(log.close)
         self.daemon = subprocess.Popen(
-            [BIN, "run", "-c", self.config], env=self.env, start_new_session=True,
+            [BIN, "run", "-c", self.config, *args], env=self.env, start_new_session=True, cwd=self.root,
             stdout=log, stderr=subprocess.STDOUT,
         )
         self.addCleanup(self.cleanup_processes)
@@ -97,6 +97,63 @@ class DaemonTest(unittest.TestCase):
         self.assertFalse(self.control.exists())
         with self.assertRaises(ProcessLookupError):
             os.killpg(self.daemon.pid, 0)
+
+    def test_mismatched_broadcast_commands_do_not_change_workers(self):
+        self.start(f'[a]\nexec_start = "{SLEEP}"\n[b]\nexec_start = "{SLEEP}"')
+        before = [self.status(name) for name in ("a", "b")]
+        for outer, inner in (("status", "worker:inc"), ("stop", "worker:status")):
+            responses = request(self.control, {"command_type": outer, "pid": 0,
+                                "command": {"command": inner, "pid": 0}})
+            self.assertEqual([r["status"] for r in responses], ["error", "error"])
+            self.assertEqual([self.status(name) for name in ("a", "b")], before)
+        self.assertIn("[a] active", self.cli("status").stdout)
+        self.stop()
+
+    def test_prefixed_daemon_socket(self):
+        self.control = self.root / "custom.sock"
+        spec = f"unix::{self.control}"
+        self.start(f'[w]\nexec_start = "{SLEEP}"', "-d", spec)
+        self.assertIn("w", self.cli("list", "-d", spec).stdout)
+        self.assertIn("[w] active", self.cli("status", "-d", spec).stdout)
+        self.cli("stop", "-d", spec)
+        self.assertEqual(self.daemon.wait(timeout=8), 0)
+        self.assertFalse(self.control.exists())
+
+    def test_relative_control_socket_for_manual_ack(self):
+        work = self.root / "work"
+        work.mkdir()
+        script = self.root / "ack.py"
+        script.write_text(
+            "import os, socket, time\n"
+            "with socket.socket(socket.AF_UNIX) as s:\n"
+            "    s.connect(os.environ['TEST_SOCK_PATH'])\n"
+            """    s.sendall(b'{"command":"worker:ack","pid":0}\\n')\n"""
+            "open('ready', 'w').close()\ntime.sleep(120)\n"
+        )
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nworking_directory = "{work}"\n'
+                   'control_socket = "unix::./custom.sock"\nenvironment_base_name = "TEST"\nack = "manual"')
+        _, old = self.status("w")
+        self.assertEqual(len(old), 1)
+        eventually((work / "ready").exists)
+        self.cli("ctrl", "w", "upgrade")
+        _, new = self.status("w")
+        self.assertEqual(len(new), 1)
+        self.assertFalse(exists(old[0]))
+        self.stop()
+        self.assertFalse((self.root / "custom.sock").exists())
+
+    def test_no_shared_sockets_override_stale_counts(self):
+        self.env["LISTEN_FDS"] = "4"
+        script = self.root / "counts.py"
+        script.write_text("import os, time\nfrom pathlib import Path\n"
+                          "Path('counts').write_text(os.environ['LISTEN_FDS'] + ':' + os.environ['TEST_FD_COUNT'])\n"
+                          "time.sleep(120)\n")
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\nenvironment_base_name = "TEST"\n'
+                   'environments = ["TEST_FD_COUNT=2"]')
+        counts = self.root / "counts"
+        eventually(lambda: counts.exists() and counts.stat().st_size)
+        self.assertEqual(counts.read_text(), "0:0")
+        self.stop()
 
     def test_scaling_restart_and_timer_upgrade(self):
         self.start(f'[w]\nexec_start = "{SLEEP}"\nnumprocesses = 2\nrestart = "always"')

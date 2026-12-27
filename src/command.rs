@@ -77,6 +77,27 @@ pub enum CommandType {
     Stop,
 }
 
+impl CommandType {
+    pub fn broadcast_command(&self) -> Option<Command> {
+        match self {
+            Self::Status => Some(Command::Status),
+            Self::Stop => Some(Command::Stop),
+            Self::List | Self::CtrlWorker => None,
+        }
+    }
+}
+
+#[test]
+fn test_broadcast_commands() {
+    assert_eq!(
+        CommandType::Status.broadcast_command(),
+        Some(Command::Status)
+    );
+    assert_eq!(CommandType::Stop.broadcast_command(), Some(Command::Stop));
+    assert_eq!(CommandType::List.broadcast_command(), None);
+    assert_eq!(CommandType::CtrlWorker.broadcast_command(), None);
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CtrlCommand {
     pub command: Command,

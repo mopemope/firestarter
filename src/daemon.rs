@@ -62,13 +62,7 @@ impl Daemon {
             .monitors
             .get(name)
             .context("worker is unavailable")
-            .and_then(|_| {
-                send_ctrl_command(
-                    &self.config.workers[name].control_sock(name),
-                    cmd,
-                    &STOP_REQUESTED,
-                )
-            });
+            .and_then(|monitor| send_ctrl_command(&monitor.sock_path, cmd, &STOP_REQUESTED));
         result.unwrap_or_else(|e| CommandResponse {
             status: Status::Error,
             command: cmd.command.clone(),
@@ -87,14 +81,30 @@ impl Daemon {
                 send_response(stream, &self.worker_response(&name, &command))?;
             }
             CommandType::Status | CommandType::Stop => {
+                let expected = cmd
+                    .command_type
+                    .broadcast_command()
+                    .context("invalid broadcast")?;
                 let command = cmd.command.context("missing worker command")?;
+                let valid = command.command == expected;
                 let responses: Vec<_> = self
                     .config
                     .workers
                     .keys()
-                    .map(|n| self.worker_response(n, &command))
+                    .map(|n| {
+                        if valid {
+                            self.worker_response(n, &command)
+                        } else {
+                            CommandResponse {
+                                status: Status::Error,
+                                command: expected.clone(),
+                                pid: self.pid.as_raw() as u32,
+                                message: format!("[{}] mismatched broadcast command", n),
+                            }
+                        }
+                    })
                     .collect();
-                let stop = matches!(cmd.command_type, CommandType::Stop);
+                let stop = valid && expected == Command::Stop;
                 let result = serde_json::to_writer(&mut *stream, &responses);
                 if stop {
                     // A disconnect must not cancel an accepted stop request.
@@ -141,7 +151,7 @@ impl Daemon {
                         pid: self.pid.as_raw() as u32,
                         signal: None,
                     };
-                    match send_ctrl_command(&config.control_sock(name), &cmd, &STOP_REQUESTED) {
+                    match send_ctrl_command(&monitor.sock_path, &cmd, &STOP_REQUESTED) {
                         Ok(res) if matches!(res.status, Status::Ok) => {
                             monitor.executable = executable
                         }
@@ -224,8 +234,7 @@ impl Daemon {
                         pid: self.pid.as_raw() as u32,
                         signal: None,
                     };
-                    let sock_path = self.config.workers[name].control_sock(name);
-                    if let Err(e) = send_ctrl_command(&sock_path, &cmd, &STOP_REQUESTED) {
+                    if let Err(e) = send_ctrl_command(&monitor.sock_path, &cmd, &STOP_REQUESTED) {
                         warn!("[{}] failed to request upgrade: {}", name, e);
                     }
                 }

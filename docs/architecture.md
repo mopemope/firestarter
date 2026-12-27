@@ -38,9 +38,9 @@ firestarter run            (daemon; src/daemon.rs)
 ### Environment given to workers
 | Variable | Meaning |
 |---|---|
-| `LISTEN_FDS` | number of shared sockets (systemd protocol; fds are allocated after step 3, so normally start at 3) |
+| `LISTEN_FDS` | number of shared sockets, including zero (systemd protocol; fds are allocated after step 3, so normally start at 3) |
 | `<BASE>_FD_COUNT`, `<BASE>_FD_<i>` | same count, and the i-th fd number |
-| `<BASE>_SOCK_FD`, `<BASE>_SOCK_PATH` | monitor control socket fd / path (workers use it for manual ack) |
+| `<BASE>_SOCK_FD`, `<BASE>_SOCK_PATH` | monitor control socket fd / absolute filesystem path (workers use it for manual ack) |
 | `<BASE>_MASTER_PID` | monitor pid |
 | `<BASE>_WATCH_FILE` | only if `live_check_timeout > 0`; worker must touch it periodically. The legacy FIRESTARTER_WATCH_FILE alias is also exported |
 | `environments = [...]` from config | user env, applied first (extras above win on conflict) |
@@ -51,6 +51,11 @@ firestarter run            (daemon; src/daemon.rs)
 `<app>-control.socket` (daemon), `<app>-<worker>.socket` (monitor, or config `control_socket`),
 `<app>-process-<worker>-<id>.id` (live-check watch files). `<app>` is `firestarter` unless the env var
 `FIRESTARTER_APP_NAME` is set — **use that plus `TMPDIR` to isolate test daemons** (`scripts/smoke.sh` does).
+
+Custom daemon (`-d`) and monitor (`control_socket`) paths accept an optional `unix::` prefix.
+Use `./name` or `unix::name` for a local filename. Relative paths resolve from the invoking process's current directory.
+Monitor paths must fit the Unix socket address limit after conversion to absolute paths. A worker's
+`working_directory` does not affect the path exported for manual ACKs.
 
 ## 2. Control protocol
 
@@ -67,6 +72,8 @@ client ◀────response───── daemon ◀──CommandResponse─
   The CLI accepts `start stop inc dec upgrade killall status restart` only (`Command::from_str`); `ack` is sent by workers.
 - Responses: `ctrl_worker` -> one `CommandResponse { status: "ok"|"error", command, pid, message }`;
   `status` and `stop` -> JSON array of `CommandResponse` (one per worker); `list` -> `ListResponse { pid, workers }`.
+- `status` and `stop` require a matching nested `worker:status` or `worker:stop` command.
+  A mismatch returns an error for each group without forwarding or shutting down.
 - `stop` = send `worker:stop` to every worker group, then signal and reap each monitor. Monitors clean up workers before exit.
 - `worker:ack` never gets a response (the monitor ignores it outside an upgrade).
 - The wire names are pinned by `command::test_command_wire_format`; changing them breaks workers that ack manually.

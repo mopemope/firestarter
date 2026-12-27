@@ -32,6 +32,34 @@ impl Drop for SocketPath {
     }
 }
 
+// Both endpoints must use the filesystem name, never the address prefix.
+pub fn control_path(spec: &str) -> Result<String> {
+    match spec.parse::<ListenFd>()? {
+        ListenFd::UnixListener(path) => path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!("invalid control socket path")),
+        _ => anyhow::bail!("expected a Unix control socket"),
+    }
+}
+
+#[test]
+fn test_control_path() {
+    assert_eq!(control_path("unix::./a::b").unwrap(), "./a::b");
+    assert_eq!(control_path("unix::monitor.sock").unwrap(), "monitor.sock");
+    assert_eq!(control_path("/tmp/a::b").unwrap(), "/tmp/a::b");
+    for invalid in [
+        "",
+        "unix::",
+        "udp::1234",
+        "tcp::1234",
+        "1234",
+        "127.0.0.1:80",
+    ] {
+        assert!(control_path(invalid).is_err());
+    }
+}
+
 impl ListenFd {
     /// Creates a new listener from a string.
     pub fn new_listener(s: &str) -> Result<ListenFd> {
@@ -108,11 +136,7 @@ impl ListenFd {
     }
 
     pub fn bind_control(path: &str) -> Result<(std::os::unix::net::UnixListener, SocketPath)> {
-        let spec: Self = path.parse()?;
-        anyhow::ensure!(
-            matches!(spec, Self::UnixListener(_)),
-            "expected a Unix control socket"
-        );
+        let spec = Self::UnixListener(PathBuf::from(path));
         let (fd, path) = spec.bind(1)?;
         let listener = std::os::unix::net::UnixListener::from(fd);
         listener.set_nonblocking(true)?;
