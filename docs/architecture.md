@@ -126,5 +126,15 @@ Death by any other signal -> treated like 255 (respawned).
 
 - Both executable lookup and worker launch resolve `exec_start` against `working_directory`. Configuration and CLI errors produce a diagnostic and a nonzero status.
 - Each monitor is reaped by its own PID. Signal handlers set atomic flags, and shutdown waits without respawning exiting monitors.
-- Size rotation numbers backups from 1. Timed rotation uses Jiff for UTC/local calendar time and retains matching timestamped files. Local midnight follows timezone transitions.
+- Identical `stdout_log` and `stderr_log` specifications within a worker group share one writer.
+  Use separate files for distinct policies or groups. Ordering between the two streams is not guaranteed.
+- Size rotation allows an exact fit and splits oversized writes at the byte limit. Backups start at 1.
+- Timed rotation checks the deadline before each write, including the first write after startup.
+  The initial interval starts at the existing log's modification time. `MIDNIGHT` counts calendar days
+  in the chosen timezone across clock changes. `D` counts elapsed 24-hour periods.
+  Empty intervals advance the deadline without evicting an existing backup.
+  Repeated timestamps get a numeric suffix such as `.1`. Retention uses modification time and
+  only considers regular files with valid timestamps of the configured precision and optional collision suffix.
+- Sizes and intervals must be positive. Timezones accept U/UTC and L/LOCAL (case insensitive).
+  A zero backup count retains no rotated data.
 - The build requires Rust 1.85 or newer. The project checks the lockfile on the minimum toolchain and on stable, beta and nightly Rust.

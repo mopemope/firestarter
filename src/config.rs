@@ -358,6 +358,25 @@ fn test_parse_sample_config() {
     assert_eq!(RunUpgrader::None, w.run_upgrader);
     assert!(w.upgrader_cmd.is_empty());
     assert!(w.control_socket.is_none());
+    assert!(w.stdout_log.is_none() && w.stderr_log.is_none());
+}
+
+#[test]
+fn test_log_config_validation() {
+    for (field, spec) in [
+        ("stdout_log", "size:0:2:worker.log"),
+        ("stderr_log", "time:0:MIDNIGHT:U:2:worker.log"),
+        ("stdout_log", "time:1:H:invalid:2:worker.log"),
+    ] {
+        let input = format!(
+            r#"[worker]
+exec_start = "/bin/true"
+{} = "{}""#,
+            field, spec
+        );
+        let err = parse_config_toml(&input).unwrap_err();
+        assert_eq!(err.to_string(), format!("[worker] invalid {}", field));
+    }
 }
 
 #[test]
@@ -388,6 +407,7 @@ fn test_worker_config_defaults() {
     let w: WorkerConfig = from_str(r#"exec_start = "/bin/true""#).unwrap();
     assert_eq!(1, w.numprocesses);
     assert!(w.control_socket.is_none());
+    assert!(w.stdout_log.is_none() && w.stderr_log.is_none());
     assert!(!w.start_immediate);
     assert!(matches!(w.restart, RestartStrategy::None));
     assert!(matches!(w.ack, AckKind::Timer));

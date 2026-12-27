@@ -101,7 +101,10 @@ impl<'a> Worker<'a> {
             }
         }
 
-        if self.stderr_log.is_none() {
+        // A second file descriptor would keep writing into the old backup
+        // after the first stream rotates a shared log.
+        let shared_log = self.config.stdout_log == self.config.stderr_log;
+        if !shared_log && self.stderr_log.is_none() {
             if let Some(ref s) = self.config.stderr_log {
                 let w = Worker::get_log_writer(s)?;
                 self.stderr_log = Some(w);
@@ -115,7 +118,12 @@ impl<'a> Worker<'a> {
                         monitor.watch_io(stdout.into(), OutputKind::StdOut)?;
                     }
                     if let Some(stderr) = child.stderr.take() {
-                        monitor.watch_io(stderr.into(), OutputKind::StdErr)?;
+                        let kind = if shared_log {
+                            OutputKind::StdOut
+                        } else {
+                            OutputKind::StdErr
+                        };
+                        monitor.watch_io(stderr.into(), kind)?;
                     }
                 }
                 info!("spawned process {}", p.process_name());
