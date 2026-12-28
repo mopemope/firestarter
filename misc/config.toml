@@ -55,27 +55,19 @@ ack = "manual"
 # set gid.
 # gid = 10
 
-# set stdout to file.
-# size and timed rotate supported.
-# the format is below.
-# size:<max file size>:<number of backup>:<output path>
-# time:<rollover interval>:<type of interval>:<timzone for rotate>:<number of backup>:<output path>
-# the type of timezeone for rotate,the list of possible values is below.
-#‘U’UTC
-#‘L’Local
-# the type of interval,the list of possible values is below.
-#‘S’Seconds
-#‘M’Minutes
-#‘H’Hours
-#‘D’Days
-#
-# exmple
+# Log rotation formats
+# size:<positive byte limit>:<backup count>:<path>
+# time:<positive interval>:<unit>:<timezone>:<backup count>:<path>
+# Units are S, M, H, D for elapsed time or MIDNIGHT for calendar days.
+# Use U or UTC for UTC, L or LOCAL for local time.
+# A backup count of zero discards rotated data.
+# Writes larger than the size limit are split across files.
 # stdout_log = "size:10240:5:/tmp/web1_out.log"
 # it rolls over in 3 days and keeps 5 backups.
 # stdout_log = "time:3:D:U:5:/tmp/web1_out.log"
 
-# set stderr to file.
-# it is the same as stdout.
+# To combine stdout and stderr in a worker group, use identical log settings.
+# Otherwise give each stream its own path.
 # stderr_log = "size:10240:5:/tmp/web1_err.log"
 
 # set process live check configuration.

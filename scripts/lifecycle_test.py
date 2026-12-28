@@ -27,6 +27,14 @@ def eventually(check, timeout=8):
     raise AssertionError(f"timed out waiting for {check}")
 
 
+def read_log(path):
+    # The active path can disappear between rename and reopening the file.
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return ""
+
+
 def request(path, body, response=True):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.settimeout(10)
@@ -386,6 +394,72 @@ class DaemonTest(unittest.TestCase):
         self.assertFalse(any(map(exists, old)))
         self.stop()
 
+    def test_expired_log_rotates_on_first_write_without_clobbering_backups(self):
+        active = self.root / "worker.log"
+        backup = self.root / "worker.log.20010909014640"
+        unrelated = self.root / "worker.log.00000000000000"
+        active.write_text("expired")
+        os.utime(active, (1000000000, 1000000000))
+        backup.write_text("previous")
+        unrelated.write_text("unrelated")
+        # Retention must follow mtime even when the local clock goes back.
+        oldest = self.root / "worker.log.20990101000000"
+        oldest.write_text("oldest")
+        os.utime(oldest, (946684800, 946684800))
+        self.start(f'[w]\nexec_start = """/bin/sh -c "echo fresh; exec {SLEEP}" """\n'
+                   f'stdout_log = "time:1:S:U:2:{active}"')
+        eventually(lambda: "fresh" in read_log(active))
+        self.assertEqual(active.read_text(), "fresh\n")
+        self.assertEqual(backup.read_text(), "previous")
+        self.assertEqual(Path(str(backup) + ".1").read_text(), "expired")
+        self.assertEqual(unrelated.read_text(), "unrelated")
+        self.assertFalse(oldest.exists())
+        self.stop()
+
+    def test_empty_expired_log_does_not_evict_last_nonempty_backup(self):
+        active = self.root / "idle.log"
+        backup = self.root / "idle.log.20000101000000"
+        backup.write_text("last message")
+        os.utime(backup, (946684800, 946684800))
+        active.touch()
+        os.utime(active, (1000000000, 1000000000))
+        self.start(f'[w]\nexec_start = """/bin/sh -c "echo first; exec {SLEEP}" """\n'
+                   f'stdout_log = "time:1:S:U:1:{active}"')
+        eventually(lambda: read_log(active) == "first\n")
+        self.assertEqual(backup.read_text(), "last message")
+        self.assertFalse((self.root / "idle.log.20010909014640").exists())
+        self.stop()
+
+    def test_oversized_log_write_respects_file_limit(self):
+        log = self.root / "large.log"
+        self.start(f'[w]\nexec_start = """/bin/sh -c "printf 1234567890abcdefghij; exec {SLEEP}" """\n'
+                   f'stdout_log = "size:8:3:{log}"')
+        eventually(lambda: read_log(log).endswith("ij"))
+        self.assertEqual(log.read_text(), "ghij")
+        self.assertEqual(Path(str(log) + ".1").read_text(), "90abcdef")
+        self.assertEqual(Path(str(log) + ".2").read_text(), "12345678")
+        self.assertFalse(Path(str(log) + ".3").exists())
+        self.stop()
+
+    def test_shared_stdout_and_stderr_follow_rotation(self):
+        log = self.root / "both.log"
+        script = self.root / "shared.py"
+        script.write_text(
+            "import sys, time\nfrom pathlib import Path\n"
+            "for msg in ('aaaa', 'bbbb', 'c'):\n"
+            " print(msg, file=sys.stderr if msg == 'c' else sys.stdout, flush=True)\n"
+            " while not Path(msg).exists(): time.sleep(0.01)\n"
+            "time.sleep(120)\n"
+        )
+        self.start(f'[w]\nexec_start = "{sys.executable} {script}"\n'
+                   f'stdout_log = "size:8:2:{log}"\nstderr_log = "size:8:2:{log}"')
+        for msg in ("aaaa", "bbbb", "c"):
+            expected = "bbbb\nc\n" if msg == "c" else msg + "\n"
+            eventually(lambda: read_log(log) == expected)
+            (self.root / msg).touch()
+        self.assertEqual(Path(str(log) + ".1").read_text(), "aaaa\n")
+        self.stop()
+
     def test_log_rotation_preserves_other_files(self):
         log = self.root / "app.worker.log"
         timed = self.root / "time[1].log"
@@ -402,7 +476,7 @@ class DaemonTest(unittest.TestCase):
         )
         self.start(f'[w]\nexec_start = "{sys.executable} {script}"\n'
                    f'stdout_log = "size:8:2:{log}"\nstderr_log = "time:1:S:U:0:{timed}"')
-        eventually(lambda: timed.is_file() and timed.read_text() == "new\n")
+        eventually(lambda: read_log(timed) == "new\n")
         self.assertEqual(log.read_text(), "cccc\n")
         self.assertEqual(Path(str(log) + ".1").read_text(), "bbbb\n")
         self.assertEqual(Path(str(log) + ".2").read_text(), "aaaa\n")
